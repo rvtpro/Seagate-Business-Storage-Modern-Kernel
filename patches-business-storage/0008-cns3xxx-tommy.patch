@@ -1,0 +1,1120 @@
+diff -ru a/arch/arm/include/asm/glue-cache.h b/arch/arm/include/asm/glue-cache.h
+--- a/arch/arm/include/asm/glue-cache.h	2023-12-20 18:00:29.000000000 +0200
++++ b/arch/arm/include/asm/glue-cache.h	2026-10-01 01:19:56.662506006 +0300
+@@ -153,9 +153,15 @@
+ #define __cpuc_flush_user_range		__glue(_CACHE,_flush_user_cache_range)
+ #define __cpuc_coherent_kern_range	__glue(_CACHE,_coherent_kern_range)
+ #define __cpuc_coherent_user_range	__glue(_CACHE,_coherent_user_range)
+-#define __cpuc_flush_dcache_area	__glue(_CACHE,_flush_kern_dcache_area)
+ 
+-#define dmac_flush_range		__glue(_CACHE,_dma_flush_range)
++#ifndef CONFIG_DMA_CACHE_FIQ_BROADCAST
++# define __cpuc_flush_dcache_area	__glue(_CACHE,_flush_kern_dcache_area)
++# define dmac_flush_range		__glue(_CACHE,_dma_flush_range)
++#else
++# define __cpuc_flush_dcache_area	__glue(fiq,_flush_kern_dcache_area)
++# define dmac_flush_range		__glue(fiq,_dma_flush_range)
++#endif
++
+ #endif
+ 
+ #endif
+diff -ru a/arch/arm/mach-cns3xxx/cns3420vb.c b/arch/arm/mach-cns3xxx/cns3420vb.c
+--- a/arch/arm/mach-cns3xxx/cns3420vb.c	2023-12-20 18:00:29.000000000 +0200
++++ b/arch/arm/mach-cns3xxx/cns3420vb.c	2026-10-01 01:19:56.668603646 +0300
+@@ -13,6 +13,8 @@
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/compiler.h>
++#include <linux/i2c.h>
++#include <linux/i2c-gpio.h> 
+ #include <linux/io.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/serial_core.h>
+@@ -23,16 +25,27 @@
+ #include <linux/mtd/partitions.h>
+ #include <linux/usb/ehci_pdriver.h>
+ #include <linux/usb/ohci_pdriver.h>
++#include <linux/proc_fs.h>
++ 
+ #include <asm/setup.h>
+ #include <asm/mach-types.h>
+ #include <asm/mach/arch.h>
+ #include <asm/mach/map.h>
+ #include <asm/mach/time.h>
+-#include "cns3xxx.h"
+-#include "pm.h"
++
++#include <linux/platform_data/cns3xxx.h>
++
++#include <mach/cns3xxx.h>
++#include <mach/pm.h>
++#include <mach/gpio.h>
++#include <mach/gpio-regs.h>
++
+ #include "core.h"
+ #include "devices.h"
+ 
++struct proc_dir_entry *cns3xxx_proc_dir;
++EXPORT_SYMBOL_GPL(cns3xxx_proc_dir); 
++
+ /*
+  * NOR Flash
+  */
+@@ -204,24 +217,207 @@
+ };
+ 
+ /*
++ * Ethernet
++ */
++static struct cns3xxx_plat_info laguna_net_data = {
++	.ports = 0x01,
++	.phy = {
++		0,
++		1,
++		2,
++	},
++};
++
++static struct resource laguna_net_resource[] = {
++	{
++		.name = "eth0_mem",
++		.start = CNS3XXX_SWITCH_BASE,
++		.end = CNS3XXX_SWITCH_BASE + SZ_4K - 1,
++		.flags = IORESOURCE_MEM
++	}, {
++		.name = "eth_rx",
++		.start = IRQ_CNS3XXX_SW_R0RXC,
++		.end = IRQ_CNS3XXX_SW_R0RXC,
++		.flags = IORESOURCE_IRQ
++	}, {
++		.name = "eth_stat",
++		.start = IRQ_CNS3XXX_SW_STATUS,
++		.end = IRQ_CNS3XXX_SW_STATUS,
++		.flags = IORESOURCE_IRQ
++	}
++};
++
++static u64 laguna_net_dmamask = DMA_BIT_MASK(32);
++static struct platform_device laguna_net_device = {
++	.name = "cns3xxx_eth",
++	.num_resources = ARRAY_SIZE(laguna_net_resource),
++	.resource = laguna_net_resource,
++	.dev = {
++		.dma_mask = &laguna_net_dmamask,
++		.coherent_dma_mask = DMA_BIT_MASK(32),
++		.platform_data = &laguna_net_data,
++	}
++};
++
++/*
++ * I2C
++ */
++static struct i2c_board_info cns3xxx_i2c_devices[] __initdata = {
++        {
++                I2C_BOARD_INFO("24c16", 0x50),
++        },
++
++#if defined(CONFIG_SENSORS_ADT7475)
++        {
++                I2C_BOARD_INFO("adt7473", 0x2e),
++        },
++#endif
++
++};
++
++static struct resource cns3xxx_i2c_resource[] = {
++        [0] = {
++                .start          = CNS3XXX_SSP_BASE + 0x20,
++                .end            = 0x7100003f,
++                .flags          = IORESOURCE_MEM,
++        },
++        [1] = {
++                .start          = IRQ_CNS3XXX_I2C,
++                .flags          = IORESOURCE_IRQ,
++        },
++};
++
++static struct platform_device cns3xxx_i2c_controller_device = {
++        .name           = "cns3xxx-i2c",
++        .num_resources  = 2,
++        .resource       = cns3xxx_i2c_resource,
++};
++
++static struct i2c_board_info __initdata cns3xxx_i2c_gpio_devices[] = {
++
++};
++
++/*
++ * I2C GPIO
++ */
++
++static struct i2c_gpio_platform_data cns3xxx_i2c_data = {
++        .sda_pin                = 1,
++        .sda_is_open_drain      = 0,
++        .scl_pin                = 0,
++        .scl_is_open_drain      = 0,
++        .udelay                 = 2,
++};
++
++static struct platform_device cns3xxx_i2c_gpio_controller_device = {
++        .name           = "i2c-gpio",
++        .id             = 1,
++        .dev            = {
++                .platform_data  = &cns3xxx_i2c_data,
++        },
++};
++
++/* RTC */
++static struct resource cns3xxx_rtc_resources[] = {
++	[0] = {
++		.start = CNS3XXX_RTC_BASE,
++		.end   = CNS3XXX_RTC_BASE + PAGE_SIZE - 1,
++		.flags = IORESOURCE_MEM,
++	},
++	[1] = {
++		.start = IRQ_CNS3XXX_RTC,
++		.end   = IRQ_CNS3XXX_RTC,
++		.flags = IORESOURCE_IRQ,
++	}
++};
++
++static struct platform_device cns3xxx_rtc_device = {
++	.name	   = "cns3xxx-rtc",
++	.id	     = -1,
++	.num_resources  = ARRAY_SIZE(cns3xxx_rtc_resources),
++	.resource       = cns3xxx_rtc_resources,
++}; 
++ 
++
++/* GPIO */
++static struct resource cns3xxx_gpio_resources[] = {
++	[0] = {
++		.start = CNS3XXX_GPIOA_BASE,
++		.end   = CNS3XXX_GPIOA_BASE + GPIO_BOUNCE_PRESCALE_OFFSET + 3,
++		.flags = IORESOURCE_MEM,
++		.name  = "GPIOA",
++	},
++	[1] = {
++		.start = CNS3XXX_GPIOB_BASE,
++		.end   = CNS3XXX_GPIOB_BASE + GPIO_BOUNCE_PRESCALE_OFFSET + 3,
++		.flags = IORESOURCE_MEM,
++		.name  = "GPIOB",
++	},
++	[2] = {
++		.start = IRQ_CNS3XXX_GPIOA,
++		.flags = IORESOURCE_IRQ,
++		.name  = "GPIOA",
++	},
++	[3] = {
++		.start = IRQ_CNS3XXX_GPIOB,
++		.flags = IORESOURCE_IRQ,
++		.name  = "GPIOB",
++	},
++	[4] = {
++		.start = CNS3XXX_MISC_BASE,
++		.end   = CNS3XXX_MISC_BASE + 0x799,
++		.flags = IORESOURCE_MEM,
++		.name  = "MISC"
++	},
++
++};
++
++static struct platform_device cns3xxx_gpio_device = {
++	.name		= "gpio-cns3xxx",
++	.id		= -1,
++	.num_resources	= ARRAY_SIZE(cns3xxx_gpio_resources),
++	.resource	= cns3xxx_gpio_resources,
++};
++
++/* I2S */
++static struct resource cns3xxx_i2s_resource = {
++	.start	  = CNS3XXX_I2S_BASE,
++	.end	    = CNS3XXX_I2S_BASE + 0x53,
++	.flags	  = IORESOURCE_MEM,
++};
++
++static struct platform_device cns3xxx_i2s_device = {
++	.name	   = "cns3xxx-i2s",
++	.num_resources  = 1,
++	.resource       = &cns3xxx_i2s_resource,
++}; 
++
++/*
+  * Initialization
+  */
+ static struct platform_device *cns3420_pdevs[] __initdata = {
++	&cns3xxx_rtc_device, 
++	&cns3xxx_gpio_device,
+ 	&cns3420_nor_pdev,
+-	&cns3xxx_usb_ehci_device,
+-	&cns3xxx_usb_ohci_device,
++	&cns3xxx_i2c_controller_device,
++	&cns3xxx_i2c_gpio_controller_device,
++//	&cns3xxx_i2s_device,
++    &laguna_net_device,
+ };
+ 
+ static void __init cns3420_init(void)
+ {
+-	cns3xxx_l2x0_init();
+-
+ 	platform_add_devices(cns3420_pdevs, ARRAY_SIZE(cns3420_pdevs));
+ 
+ 	cns3xxx_ahci_init();
+ 	cns3xxx_sdhci_init();
+ 
++	i2c_register_board_info(0, cns3xxx_i2c_devices,
++			ARRAY_SIZE(cns3xxx_i2c_devices)); 
++	
+ 	pm_power_off = cns3xxx_power_off;
++
++	cns3xxx_proc_dir = proc_mkdir("cns3xxx", NULL);
+ }
+ 
+ static struct map_desc cns3420_io_desc[] __initdata = {
+@@ -230,7 +426,17 @@
+ 		.pfn		= __phys_to_pfn(CNS3XXX_UART0_BASE),
+ 		.length		= SZ_4K,
+ 		.type		= MT_DEVICE,
+-	},
++	}, {
++		.virtual	= CNS3XXX_USB_BASE_VIRT,
++		.pfn		= __phys_to_pfn(CNS3XXX_USB_BASE),
++		.length		= SZ_4K,
++		.type		= MT_DEVICE,
++	}, {
++		.virtual	= CNS3XXX_USB_OHCI_BASE_VIRT,
++		.pfn		= __phys_to_pfn(CNS3XXX_USB_OHCI_BASE),
++		.length		= SZ_4K,
++		.type		= MT_DEVICE,
++	}, 
+ };
+ 
+ static void __init cns3420_map_io(void)
+@@ -241,7 +447,8 @@
+ 	cns3420_early_serial_setup();
+ }
+ 
+-MACHINE_START(CNS3420VB, "Cavium Networks CNS3420 Validation Board")
++MACHINE_START(CNS3420VB, "Seagate CNS3420 NAS")
++	.smp		= smp_ops(cns3xxx_smp_ops),
+ 	.atag_offset	= 0x100,
+ 	.map_io		= cns3420_map_io,
+ 	.init_irq	= cns3xxx_init_irq,
+Только в b/arch/arm/mach-cns3xxx: cns3420vb.c.orig
+diff -ru a/arch/arm/mach-cns3xxx/core.c b/arch/arm/mach-cns3xxx/core.c
+--- a/arch/arm/mach-cns3xxx/core.c	2026-10-01 01:14:17.169380042 +0300
++++ b/arch/arm/mach-cns3xxx/core.c	2026-10-01 01:19:56.673506091 +0300
+@@ -8,10 +8,12 @@
+ #include <linux/init.h>
+ #include <linux/interrupt.h>
+ #include <linux/clockchips.h>
++#include <linux/gpio.h>
+ #include <linux/io.h>
+ #include <linux/irqchip/arm-gic.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <asm/smp_twd.h>
+ #include <asm/mach/arch.h>
+ #include <asm/mach/map.h>
+ #include <asm/mach/time.h>
+@@ -22,6 +24,7 @@
+ #include "core.h"
+ #include <mach/pm.h>
+ 
++#define IRQ_LOCALTIMER 29
+ #define MAX(x, y) (((x) > (y)) ? (x) : (y))
+ static struct map_desc cns3xxx_io_desc[] __initdata = {
+ 	{
+@@ -35,17 +38,27 @@
+ 		.length		= MAX(SZ_4K, PAGE_SIZE),
+ 		.type		= MT_DEVICE,
+ 	}, {
++		.virtual	= CNS3XXX_L2C_BASE_VIRT,
++		.pfn		= __phys_to_pfn(CNS3XXX_L2C_BASE),
++		.length		= MAX(SZ_8K, PAGE_SIZE),
++		.type		= MT_DEVICE,
++	}, {
++		.virtual	= CNS3XXX_SWITCH_BASE_VIRT,
++		.pfn		= __phys_to_pfn(CNS3XXX_SWITCH_BASE),
++		.length		= MAX(SZ_4K, PAGE_SIZE),
++		.type		= MT_DEVICE,
++	}, {
+ 		.virtual	= CNS3XXX_MISC_BASE_VIRT,
+ 		.pfn		= __phys_to_pfn(CNS3XXX_MISC_BASE),
+ 		.length		= MAX(SZ_4K, PAGE_SIZE),
+ 		.type		= MT_DEVICE,
+ 	}, {
+-	        .virtual        = CNS3XXX_GPIOA_BASE_VIRT,
++		.virtual        = CNS3XXX_GPIOA_BASE_VIRT,
+ 		.pfn            = __phys_to_pfn(CNS3XXX_GPIOA_BASE),
+ 		.length         = PAGE_SIZE,
+ 		.type           = MT_DEVICE,
+ 	}, {
+-	        .virtual        = CNS3XXX_GPIOB_BASE_VIRT,
++		.virtual        = CNS3XXX_GPIOB_BASE_VIRT,
+ 		.pfn            = __phys_to_pfn(CNS3XXX_GPIOB_BASE),
+ 		.length         = PAGE_SIZE,
+ 		.type           = MT_DEVICE,
+@@ -95,10 +108,34 @@
+ 		.pfn		= __phys_to_pfn(CNS3XXX_PCIE1_CFG1_BASE),
+ 		.length		= SZ_16M,
+ 		.type		= MT_DEVICE,
++	}, {
++		.virtual	= CNS3XXX_PCIE0_IO_BASE_VIRT,
++		.pfn		= __phys_to_pfn(CNS3XXX_PCIE0_IO_BASE),
++		.length		= SZ_16M,
++		.type		= MT_DEVICE,
++	}, {
++		.virtual	= CNS3XXX_PCIE1_IO_BASE_VIRT,
++		.pfn		= __phys_to_pfn(CNS3XXX_PCIE1_IO_BASE),
++		.length		= SZ_16M,
++		.type		= MT_DEVICE,
+ #endif
+ 	},
+ };
+ 
++/*** BEGIN gpio_power_off, to do: add WOL stuff ***/  
++
++int cns3xxx_gpio_power_off(void)
++{
++	/* Use gpio A pin 7 to turn off the power. */
++	if (gpio_request(7, "cns3xxx_gpio")==0) {
++		gpio_direction_output(7, 1);
++		gpio_free(7);
++	}
++
++	return 0;
++}
++/*** END gpio_power_off, to do: add WOL stuff ***/  
++
+ void __init cns3xxx_map_io(void)
+ {
+ 	iotable_init(cns3xxx_io_desc, ARRAY_SIZE(cns3xxx_io_desc));
+@@ -118,6 +155,8 @@
+ 
+ 	printk(KERN_INFO "powering system down...\n");
+ 
++	cns3xxx_gpio_power_off();
++
+ 	clkctrl = readl(pm_base + PM_SYS_CLK_CTRL_OFFSET);
+ 	clkctrl &= 0xfffff1ff;
+ 	clkctrl |= (0x5 << 9);		/* Hibernate */
+@@ -210,6 +249,41 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++static void __init cns3xxx_init_twd(void)
++{
++	static DEFINE_TWD_LOCAL_TIMER(cns3xx_twd_local_timer,
++		CNS3XXX_TC11MP_TWD_BASE,
++		IRQ_LOCALTIMER);
++
++	twd_local_timer_register(&cns3xx_twd_local_timer);
++}
++
++static u64 cns3xxx_get_cycles(struct clocksource *cs)
++{
++  u64 val;
++
++  val = readl(cns3xxx_tmr1 + TIMER_FREERUN_CONTROL_OFFSET);
++  val &= 0xffff;
++
++  return ((val << 32) | readl(cns3xxx_tmr1 + TIMER_FREERUN_OFFSET));
++}
++
++static struct clocksource clocksource_cns3xxx = {
++	.name = "freerun",
++	.rating = 200,
++	.read = cns3xxx_get_cycles,
++	.mask = CLOCKSOURCE_MASK(48),
++	.flags  = CLOCK_SOURCE_IS_CONTINUOUS,
++};
++
++static void __init cns3xxx_clocksource_init(void)
++{
++	/* Reset the FreeRunning counter */
++	writel((1 << 16), cns3xxx_tmr1 + TIMER_FREERUN_CONTROL_OFFSET);
++
++	clocksource_register_khz(&clocksource_cns3xxx, 100);
++}
++
+ /*
+  * Set up the clock source and clock events devices
+  */
+@@ -228,12 +302,12 @@
+ 	writel(0, cns3xxx_tmr1 + TIMER_FREERUN_CONTROL_OFFSET);
+ 
+ 	/* timer1 */
+-	writel(0x5C800, cns3xxx_tmr1 + TIMER1_COUNTER_OFFSET);
+-	writel(0x5C800, cns3xxx_tmr1 + TIMER1_AUTO_RELOAD_OFFSET);
+-
+ 	writel(0, cns3xxx_tmr1 + TIMER1_MATCH_V1_OFFSET);
+ 	writel(0, cns3xxx_tmr1 + TIMER1_MATCH_V2_OFFSET);
+ 
++	val = (cns3xxx_cpu_clock() >> 3) * 1000000 / HZ;
++	writel(val, cns3xxx_tmr1 + TIMER1_COUNTER_OFFSET);
++
+ 	/* mask irq, non-mask timer1 overflow */
+ 	irq_mask = readl(cns3xxx_tmr1 + TIMER1_2_INTERRUPT_MASK_OFFSET);
+ 	irq_mask &= ~(1 << 2);
+@@ -245,26 +319,14 @@
+ 	val |= (1 << 9);
+ 	writel(val, cns3xxx_tmr1 + TIMER1_2_CONTROL_OFFSET);
+ 
+-	/* timer2 */
+-	writel(0, cns3xxx_tmr1 + TIMER2_MATCH_V1_OFFSET);
+-	writel(0, cns3xxx_tmr1 + TIMER2_MATCH_V2_OFFSET);
+-
+-	/* mask irq */
+-	irq_mask = readl(cns3xxx_tmr1 + TIMER1_2_INTERRUPT_MASK_OFFSET);
+-	irq_mask |= ((1 << 3) | (1 << 4) | (1 << 5));
+-	writel(irq_mask, cns3xxx_tmr1 + TIMER1_2_INTERRUPT_MASK_OFFSET);
+-
+-	/* down counter */
+-	val = readl(cns3xxx_tmr1 + TIMER1_2_CONTROL_OFFSET);
+-	val |= (1 << 10);
+-	writel(val, cns3xxx_tmr1 + TIMER1_2_CONTROL_OFFSET);
+-
+ 	/* Make irqs happen for the system timer */
+ 	if (request_irq(timer_irq, cns3xxx_timer_interrupt,
+ 			IRQF_TIMER | IRQF_IRQPOLL, "timer", NULL))
+ 		pr_err("Failed to request irq %d (timer)\n", timer_irq);
+ 
++	cns3xxx_clocksource_init();
+ 	cns3xxx_clockevents_init(timer_irq);
++	cns3xxx_init_twd();
+ }
+ 
+ void __init cns3xxx_timer_init(void)
+@@ -276,13 +338,26 @@
+ 
+ #ifdef CONFIG_CACHE_L2X0
+ 
+-void __init cns3xxx_l2x0_init(void)
++static int cns3xxx_l2x0_enable = 1;
++
++static int __init cns3xxx_l2x0_disable(char *s)
+ {
+-	void __iomem *base = ioremap(CNS3XXX_L2C_BASE, MAX(SZ_4K, PAGE_SIZE));
++	cns3xxx_l2x0_enable = 0;
++	return 1;
++}
++__setup("nol2x0", cns3xxx_l2x0_disable);
++
++static int __init cns3xxx_l2x0_init(void)
++{
++	void __iomem *base;
+ 	u32 val;
+ 
++	if (!cns3xxx_l2x0_enable)
++		return 0;
++
++	base = ioremap(CNS3XXX_L2C_BASE, MAX(SZ_4K, PAGE_SIZE));
+ 	if (WARN_ON(!base))
+-		return;
++		return 0;
+ 
+ 	/*
+ 	 * Tag RAM Control register
+@@ -312,7 +387,10 @@
+ 
+ 	/* 32 KiB, 8-way, parity disable */
+ 	l2x0_init(base, 0x00500000, 0xfe0f0fff);
++
++	return 0;
+ }
++arch_initcall(cns3xxx_l2x0_init);
+ 
+ #endif /* CONFIG_CACHE_L2X0 */
+ 
+@@ -320,7 +398,7 @@ static void __init cns3xxx_init(void)
+ {
+ 	struct device_node *dn;
+ 
+-	cns3xxx_l2x0_init();
++	/* cns3xxx_l2x0_init() runs as an arch_initcall; no explicit call needed. */
+ 
+ 	dn = of_find_compatible_node(NULL, NULL, "cavium,cns3420-ahci");
+ 	if (of_device_is_available(dn)) {
+diff -ru a/arch/arm/mach-cns3xxx/core.h b/arch/arm/mach-cns3xxx/core.h
+--- a/arch/arm/mach-cns3xxx/core.h	2023-12-20 18:00:29.000000000 +0200
++++ b/arch/arm/mach-cns3xxx/core.h	2026-10-01 01:19:56.676506114 +0300
+@@ -10,18 +10,15 @@
+ 
+ #include <linux/reboot.h>
+ 
++extern struct smp_operations cns3xxx_smp_ops;
+ extern void cns3xxx_timer_init(void);
+ 
+-#ifdef CONFIG_CACHE_L2X0
+-void __init cns3xxx_l2x0_init(void);
+-#else
+-static inline void cns3xxx_l2x0_init(void) {}
+-#endif /* CONFIG_CACHE_L2X0 */
+-
+ #ifdef CONFIG_PCI
+ extern void __init cns3xxx_pcie_init_late(void);
++extern void __init cns3xxx_pcie_set_irqs(int bus, int *irqs);
+ #else
+ static inline void __init cns3xxx_pcie_init_late(void) {}
++static inline void cns3xxx_pcie_set_irqs(int bus, int *irqs) {}
+ #endif
+ 
+ void __init cns3xxx_map_io(void);
+diff -ru a/arch/arm/mach-cns3xxx/devices.c b/arch/arm/mach-cns3xxx/devices.c
+--- a/arch/arm/mach-cns3xxx/devices.c	2026-10-01 01:14:17.169736702 +0300
++++ b/arch/arm/mach-cns3xxx/devices.c	2026-10-01 01:19:56.678506129 +0300
+@@ -14,6 +14,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/platform_device.h>
+ //#include <mach/irqs.h>
++#include <asm/mach-types.h>
+ #include <linux/platform_data/cns3xxx.h>
+ #include <mach/pm.h>
+ #include "core.h"
+@@ -107,7 +108,11 @@
+ 	 * on Seagate Central Single Drive NAS so use with caution.
+ 	 */
+ 	/* MMC/SD pins share with GPIOA */
+-	gpioa_pins |= 0x1fff0004;
++	//if (machine_is_gw2388()) {
++	//	gpioa_pins |= 0x1fff0000;
++	//} else {
++		gpioa_pins |= 0x1fff0004;
++	//}
+ 	__raw_writel(gpioa_pins, gpioa);
+ 
+ 	cns3xxx_pwr_clk_en(CNS3XXX_PWR_CLK_EN(SDIO));
+diff -ru a/arch/arm/mach-cns3xxx/pcie.c b/arch/arm/mach-cns3xxx/pcie.c
+--- a/arch/arm/mach-cns3xxx/pcie.c	2023-12-20 18:00:29.000000000 +0200
++++ b/arch/arm/mach-cns3xxx/pcie.c	2026-10-05 21:00:00.000000000 +0300
+@@ -11,20 +11,32 @@
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/bug.h>
++#include <linux/delay.h>
+ #include <linux/pci.h>
+ #include <linux/io.h>
+ #include <linux/ioport.h>
+ #include <linux/interrupt.h>
++#include <linux/irq.h>
+ #include <linux/ptrace.h>
+ #include <asm/mach/map.h>
+-#include "cns3xxx.h"
++/*
++ * Use the same register definitions as the rest of the platform.
++ *
++ * arch/arm/mach-cns3xxx/cns3xxx.h and linux/platform_data/cns3xxx.h both define
++ * CNS3XXX_*_BASE_VIRT, and they disagree: MISC is 0xFB000000 in the former and
++ * 0xFF030000 in the latter. core.c builds the iotable from the platform_data
++ * header, so including the arch one here made every MISC access in this file go
++ * to an address that was never mapped.
++ */
++#include <linux/platform_data/cns3xxx.h>
++#include <mach/pm.h>
+ #include "core.h"
+ 
+ struct cns3xxx_pcie {
+ 	void __iomem *host_regs; /* PCI config registers for host bridge */
+ 	void __iomem *cfg0_regs; /* PCI Type 0 config registers */
+ 	void __iomem *cfg1_regs; /* PCI Type 1 config registers */
+-	unsigned int irqs[2];
++	unsigned int irqs[5];
+ 	struct resource res_io;
+ 	struct resource res_mem;
+ 	int port;
+@@ -83,6 +95,79 @@
+ 	return base + where + (devfn << 12);
+ }
+ 
++static inline int check_master_abort(struct pci_bus *bus, unsigned int devfn, int where)
++{
++	struct cns3xxx_pcie *cnspci = pbus_to_cnspci(bus);
++
++  /* check PCI-compatible status register after access */
++	if (cnspci->linked) {
++		void __iomem *host_base;
++		u32 sreg, ereg;
++
++		host_base = (void __iomem *) cnspci->host_regs;
++		sreg = __raw_readw(host_base + 0x6) & 0xF900;
++		ereg = __raw_readl(host_base + 0x104); // Uncorrectable Error Status Reg
++
++		if (sreg | ereg) {
++			/* SREG:
++			 *  BIT15 - Detected Parity Error
++			 *  BIT14 - Signaled System Error
++			 *  BIT13 - Received Master Abort
++			 *  BIT12 - Received Target Abort
++			 *  BIT11 - Signaled Target Abort
++			 *  BIT08 - Master Data Parity Error
++			 *
++			 * EREG:
++			 *  BIT20 - Unsupported Request
++			 *  BIT19 - ECRC
++			 *  BIT18 - Malformed TLP
++			 *  BIT17 - Receiver Overflow
++			 *  BIT16 - Unexpected Completion
++			 *  BIT15 - Completer Abort
++			 *  BIT14 - Completion Timeout
++			 *  BIT13 - Flow Control Protocol Error
++			 *  BIT12 - Poisoned TLP
++			 *  BIT04 - Data Link Protocol Error
++			 *
++			 * TODO: see Documentation/pci-error-recovery.txt
++			 *    implement error_detected handler
++			 */
++/*
++			printk("pci error: %04d:%02x:%02x.%02x sreg=0x%04x ereg=0x%08x", pci_domain_nr(bus), bus->number, PCI_SLOT(devfn), PCI_FUNC(devfn), sreg, ereg);
++			if (sreg & BIT(15)) printk(" <PERR");
++			if (sreg & BIT(14)) printk(" >SERR");
++			if (sreg & BIT(13)) printk(" <MABRT");
++			if (sreg & BIT(12)) printk(" <TABRT");
++			if (sreg & BIT(11)) printk(" >TABRT");
++			if (sreg & BIT( 8)) printk(" MPERR");
++
++			if (ereg & BIT(20)) printk(" Unsup");
++			if (ereg & BIT(19)) printk(" ECRC");
++			if (ereg & BIT(18)) printk(" MTLP");
++			if (ereg & BIT(17)) printk(" OFLOW");
++			if (ereg & BIT(16)) printk(" Unex");
++			if (ereg & BIT(15)) printk(" ABRT");
++			if (ereg & BIT(14)) printk(" COMPTO");
++			if (ereg & BIT(13)) printk(" FLOW");
++			if (ereg & BIT(12)) printk(" PTLP");
++			if (ereg & BIT( 4)) printk(" DLINK");
++			printk("\n");
++*/
++			pr_debug("%s failed port%d sreg=0x%04x\n", __func__,
++				pci_domain_nr(bus), sreg);
++
++			/* make sure the status bits are reset */
++			__raw_writew(sreg, host_base + 6);
++			__raw_writel(ereg, host_base + 0x104);
++			return 1;
++		}
++	}
++	else
++		return 1;
++
++  return 0;
++}
++
+ static int cns3xxx_pci_read_config(struct pci_bus *bus, unsigned int devfn,
+ 				   int where, int size, u32 *val)
+ {
+@@ -92,6 +177,11 @@
+ 
+ 	ret = pci_generic_config_read(bus, devfn, where, size, val);
+ 
++	if (check_master_abort(bus, devfn, where)) {
++		printk(KERN_ERR "pci error: %04d:%02x:%02x.%02x %02x(%d)= master_abort on read\n", pci_domain_nr(bus), bus->number, PCI_SLOT(devfn), PCI_FUNC(devfn), where, size);
++		return PCIBIOS_DEVICE_NOT_FOUND;
++	}
++
+ 	if (ret == PCIBIOS_SUCCESSFUL && !bus->number && !devfn &&
+ 	    (where & 0xffc) == PCI_CLASS_REVISION)
+ 		/*
+@@ -128,7 +218,7 @@
+ static int cns3xxx_pcie_map_irq(const struct pci_dev *dev, u8 slot, u8 pin)
+ {
+ 	struct cns3xxx_pcie *cnspci = pdev_to_cnspci(dev);
+-	int irq = cnspci->irqs[!!dev->bus->number];
++	int irq = cnspci->irqs[!!dev->bus->number + pin - 1];
+ 
+ 	pr_info("PCIe map irq: %04d:%02x:%02x.%02x slot %d, pin %d, irq: %d\n",
+ 		pci_domain_nr(dev->bus), dev->bus->number, PCI_SLOT(dev->devfn),
+@@ -154,29 +244,42 @@
+ 			.end = CNS3XXX_PCIE0_HOST_BASE - 1, /* 176 MiB */
+ 			.flags = IORESOURCE_MEM,
+ 		},
+-		.irqs = { IRQ_CNS3XXX_PCIE0_RC, IRQ_CNS3XXX_PCIE0_DEVICE, },
+-		.port = 0,
+-	},
+-	[1] = {
+-		.host_regs = (void __iomem *)CNS3XXX_PCIE1_HOST_BASE_VIRT,
+-		.cfg0_regs = (void __iomem *)CNS3XXX_PCIE1_CFG0_BASE_VIRT,
+-		.cfg1_regs = (void __iomem *)CNS3XXX_PCIE1_CFG1_BASE_VIRT,
+-		.res_io = {
+-			.name = "PCIe1 I/O space",
+-			.start = CNS3XXX_PCIE1_IO_BASE,
+-			.end = CNS3XXX_PCIE1_CFG0_BASE - 1, /* 16 MiB */
+-			.flags = IORESOURCE_IO,
+-		},
+-		.res_mem = {
+-			.name = "PCIe1 non-prefetchable",
+-			.start = CNS3XXX_PCIE1_MEM_BASE,
+-			.end = CNS3XXX_PCIE1_HOST_BASE - 1, /* 176 MiB */
+-			.flags = IORESOURCE_MEM,
++		.irqs = {
++			IRQ_CNS3XXX_PCIE0_RC,
++			IRQ_CNS3XXX_PCIE0_DEVICE,
++			IRQ_CNS3XXX_PCIE0_DEVICE,
++			IRQ_CNS3XXX_PCIE0_DEVICE,
++			IRQ_CNS3XXX_PCIE0_DEVICE,
+ 		},
+-		.irqs = { IRQ_CNS3XXX_PCIE1_RC, IRQ_CNS3XXX_PCIE1_DEVICE, },
+-		.port = 1,
+-	},
++		.port = 0,
++	}
+ };
++	// [1] = {
++		// .host_regs = (void __iomem *)CNS3XXX_PCIE1_HOST_BASE_VIRT,
++		// .cfg0_regs = (void __iomem *)CNS3XXX_PCIE1_CFG0_BASE_VIRT,
++		// .cfg1_regs = (void __iomem *)CNS3XXX_PCIE1_CFG1_BASE_VIRT,
++		// .res_io = {
++			// .name = "PCIe1 I/O space",
++			// .start = CNS3XXX_PCIE1_IO_BASE,
++			// .end = CNS3XXX_PCIE1_CFG0_BASE - 1, /* 16 MiB */
++			// .flags = IORESOURCE_IO,
++		// },
++		// .res_mem = {
++			// .name = "PCIe1 non-prefetchable",
++			// .start = CNS3XXX_PCIE1_MEM_BASE,
++			// .end = CNS3XXX_PCIE1_HOST_BASE - 1, /* 176 MiB */
++			// .flags = IORESOURCE_MEM,
++		// },
++		// .irqs = {
++			// IRQ_CNS3XXX_PCIE1_RC,
++			// IRQ_CNS3XXX_PCIE1_DEVICE,
++			// IRQ_CNS3XXX_PCIE1_DEVICE,
++			// IRQ_CNS3XXX_PCIE1_DEVICE,
++			// IRQ_CNS3XXX_PCIE1_DEVICE,
++		// },
++		// .port = 1,
++	// },
++// };
+ 
+ static void __init cns3xxx_pcie_check_link(struct cns3xxx_pcie *cnspci)
+ {
+@@ -202,7 +305,7 @@
+ 			pr_info("Link up.\n");
+ 			cnspci->linked = 1;
+ 			break;
+-		} else if (time_after(jiffies, time + 50)) {
++		} else if (time_after(jiffies, time + 1000)) {
+ 			pr_info("Device not found.\n");
+ 			break;
+ 		}
+@@ -254,14 +357,33 @@
+ static int cns3xxx_pcie_abort_handler(unsigned long addr, unsigned int fsr,
+ 				      struct pt_regs *regs)
+ {
++#if 0
++/* R14_ABORT = PC+4 for XSCALE but not ARM11MPCORE
++ * ignore imprecise aborts and use PCI-compatible Status register to
++ * determine errors instead
++ */
+ 	if (fsr & (1 << 10))
+ 		regs->ARM_pc += 4;
++#endif
+ 	return 0;
+ }
+ 
++void __init cns3xxx_pcie_set_irqs(int bus, int *irqs)
++{
++	int i;
++
++	for (i = 0; i < 4; i++)
++		cns3xxx_pcie[bus].irqs[i + 1] = irqs[i];
++}
++
++#define GPIOA_MEM_MAP_VALUE(reg_offset)	(*((uint32_t volatile *)(CNS3XXX_GPIOA_BASE_VIRT + reg_offset)))
++#define GPIOA_INPUT			GPIOA_MEM_MAP_VALUE(0x004)
++#define GPIOA_DIR			GPIOA_MEM_MAP_VALUE(0x008) 
++
+ void __init cns3xxx_pcie_init_late(void)
+ {
+ 	int i;
++	// u32 u32tmp; 
+ 	void *private_data;
+ 	struct hw_pci hw_pci = {
+ 	       .nr_controllers = 1,
+@@ -271,6 +393,55 @@
+ 	       .private_data = &private_data,
+ 	};
+ 
++	// ====================================================
++
++	/* TODO Use GPIO library APIs instead of direct register access. */
++	GPIOA_DIR &= ~(0xc00);
++	printk(KERN_DEBUG "\nGPIOA_INPUT:0x%.8x\n\n", GPIOA_INPUT);
++
++	if ((GPIOA_INPUT & 0x400) && (GPIOA_INPUT & 0x800)) {
++		printk(KERN_DEBUG "Board version 1.x.\n");
++	} else {
++		printk(KERN_DEBUG "Board version 2.x.\n");
++	}
++
++	printk(KERN_INFO "PCI-E0 uses external clock source.\n");
++	
++	printk(KERN_DEBUG "Active PCIe0 Clock, PHY and reset PCIe\n");
++	/* Enable PCIe Clock 0 */
++	cns3xxx_pwr_clk_en(0x1 << PM_CLK_GATE_REG_OFFSET_PCIE(0));
++
++	/* Software Reset PCIe 0 */
++	cns3xxx_pwr_soft_rst(0x1 << PM_SOFT_RST_REG_OFFST_PCIE(0));
++
++	// printk(KERN_INFO "PCI-E1 uses external clock source.\n");
++
++	// printk(KERN_DEBUG "Active PCIe1 Clock, PHY and reset PCIe\n");
++	// /* Enable PCIe Clock 1 */
++	// cns3xxx_pwr_clk_en(0x1 << PM_CLK_GATE_REG_OFFSET_PCIE(1));
++
++	// /* Software Reset PCIe 1 */
++	// cns3xxx_pwr_soft_rst(0x1 << PM_SOFT_RST_REG_OFFST_PCIE(1)); 
++	
++	/* Reset device */
++	// u32tmp = __raw_readl(CNS3XXX_GPIOB_BASE_VIRT + 0x8);
++	// u32tmp |= (0x1 << 28);
++	// __raw_writel(u32tmp, CNS3XXX_GPIOB_BASE_VIRT + 0x8);
++
++	// udelay(500);
++
++	// u32tmp = __raw_readl(CNS3XXX_GPIOB_BASE_VIRT + 0x0);
++	// u32tmp |= (0x1 << 28);
++	// __raw_writel(u32tmp, CNS3XXX_GPIOB_BASE_VIRT + 0x0); 
++	
++	
++	/* enable GPIO setting */
++	cns3xxx_pwr_clk_en(0x1 << PM_CLK_GATE_REG_OFFSET_GPIO);
++	cns3xxx_pwr_power_up(0x1 << PM_CLK_GATE_REG_OFFSET_GPIO);
++	cns3xxx_pwr_soft_rst(0x1 << PM_CLK_GATE_REG_OFFSET_GPIO);  
++	
++	// ====================================================	
++	
+ 	pcibios_min_io = 0;
+ 	pcibios_min_mem = 0;
+ 
+@@ -281,6 +452,10 @@
+ 		cns3xxx_pwr_clk_en(0x1 << PM_CLK_GATE_REG_OFFSET_PCIE(i));
+ 		cns3xxx_pwr_soft_rst(0x1 << PM_SOFT_RST_REG_OFFST_PCIE(i));
+ 		cns3xxx_pcie_check_link(&cns3xxx_pcie[i]);
++		if (!cns3xxx_pcie[i].linked) {
++			pr_info("PCIe: Port[%d] no link, not enumerating\n", i);
++			continue;
++		}
+ 		cns3xxx_pcie_hw_init(&cns3xxx_pcie[i]);
+ 		private_data = &cns3xxx_pcie[i];
+ 		pci_common_init(&hw_pci);
+diff -ru a/arch/arm/mach-cns3xxx/pm.c b/arch/arm/mach-cns3xxx/pm.c
+--- a/arch/arm/mach-cns3xxx/pm.c	2026-10-01 01:14:17.170635761 +0300
++++ b/arch/arm/mach-cns3xxx/pm.c	2026-10-01 01:19:56.682726978 +0300
+@@ -80,17 +80,24 @@
+ 
+ static void cns3xxx_pwr_soft_rst_force(unsigned int block)
+ {
++	unsigned int spi_block = CNS3XXX_PWR_SOFTWARE_RST(SPI_PCM_I2C);
+ 	u32 reg = __raw_readl(PM_SOFT_RST_REG);
+ 
+ 	/*
+ 	 * bit 0, 28, 29 => program low to reset,
+ 	 * the other else program low and then high
+ 	 */
++
+ 	if (block & 0x30000001) {
++		/* If bootloader is booting from SPI, SPI interface must be
++		 * enabled */
++		reg &= ~(spi_block & PM_SOFT_RST_REG_MASK);
++		reg |= (spi_block & PM_SOFT_RST_REG_MASK);
++		mdelay(100); /* wait SPI stable */
++
+ 		reg &= ~(block & PM_SOFT_RST_REG_MASK);
+ 	} else {
+ 		reg &= ~(block & PM_SOFT_RST_REG_MASK);
+-		__raw_writel(reg, PM_SOFT_RST_REG);
+ 		reg |= (block & PM_SOFT_RST_REG_MASK);
+ 	}
+ 
+@@ -101,6 +108,11 @@
+ {
+ 	static unsigned int soft_reset;
+ 
++#if defined(CONFIG_CNS3XXX_RESET_GPIO_BLOCK)
++#else
++	if (block & (0x1 << PM_SOFT_RST_REG_OFFST_GPIO))
++		return;
++#endif
+ 	if (soft_reset & block) {
+ 		/* SPI/I2C/GPIO use the same block, reset once. */
+ 		return;
+diff -ru a/arch/arm/mm/Kconfig b/arch/arm/mm/Kconfig
+--- a/arch/arm/mm/Kconfig	2026-10-01 01:14:17.172503056 +0300
++++ b/arch/arm/mm/Kconfig	2026-10-01 01:19:56.683506167 +0300
+@@ -939,7 +939,7 @@
+ 
+ config DMA_CACHE_RWFO
+ 	bool "Enable read/write for ownership DMA cache maintenance"
+-	depends on CPU_V6K && SMP
++	depends on CPU_V6K && SMP && !ARCH_CNS3XXX
+ 	default y
+ 	help
+ 	  The Snoop Control Unit on ARM11MPCore does not detect the
+Только в b/drivers/i2c/busses: Makefile.orig
+diff -ru a/drivers/mmc/host/sdhci-cns3xxx.c b/drivers/mmc/host/sdhci-cns3xxx.c
+--- a/drivers/mmc/host/sdhci-cns3xxx.c	2023-12-20 18:00:29.000000000 +0200
++++ b/drivers/mmc/host/sdhci-cns3xxx.c	2026-10-01 01:19:56.688506206 +0300
+@@ -85,9 +85,9 @@
+ 	.ops = &sdhci_cns3xxx_ops,
+ 	.quirks = SDHCI_QUIRK_BROKEN_DMA |
+ 		  SDHCI_QUIRK_DATA_TIMEOUT_USES_SDCLK |
+-		  SDHCI_QUIRK_INVERTED_WRITE_PROTECT |
+ 		  SDHCI_QUIRK_CAP_CLOCK_BASE_BROKEN |
+-		  SDHCI_QUIRK_BROKEN_TIMEOUT_VAL,
++		  SDHCI_QUIRK_BROKEN_TIMEOUT_VAL |
++		  SDHCI_QUIRK_BROKEN_CARD_DETECTION,
+ };
+ 
+ static int sdhci_cns3xxx_probe(struct platform_device *pdev)
+diff -ru a/drivers/net/ethernet/cavium/Makefile b/drivers/net/ethernet/cavium/Makefile
+--- a/drivers/net/ethernet/cavium/Makefile	2026-10-01 01:14:17.176774955 +0300
++++ b/drivers/net/ethernet/cavium/Makefile	2026-10-01 01:19:56.689506214 +0300
+@@ -4,6 +4,4 @@
+ #
+ obj-$(CONFIG_CNS3XXX_ETH) += cns3xxx_eth.o
+ obj-$(CONFIG_NET_VENDOR_CAVIUM) += common/
+-obj-$(CONFIG_NET_VENDOR_CAVIUM) += thunder/
+-obj-$(CONFIG_NET_VENDOR_CAVIUM) += liquidio/
+ obj-$(CONFIG_NET_VENDOR_CAVIUM) += octeon/
+diff -ru a/drivers/pci/probe.c b/drivers/pci/probe.c
+--- a/drivers/pci/probe.c	2023-12-20 18:00:29.000000000 +0200
++++ b/drivers/pci/probe.c	2026-10-01 01:19:56.692891815 +0300
+@@ -2764,7 +2764,8 @@
+ 	 * In the "safe" case, do not configure the MRRS.  There appear to be
+ 	 * issues with setting MRRS to 0 on a number of devices.
+ 	 */
+-	if (pcie_bus_config != PCIE_BUS_PERFORMANCE)
++	if (pcie_bus_config != PCIE_BUS_PERFORMANCE &&
++	    pcie_bus_config != PCIE_BUS_PEER2PEER)
+ 		return;
+ 
+ 	/*
+diff -ru a/drivers/spi/spi.c b/drivers/spi/spi.c
+--- a/drivers/spi/spi.c	2023-12-20 18:00:29.000000000 +0200
++++ b/drivers/spi/spi.c	2026-10-01 01:19:56.694506252 +0300
+@@ -1497,6 +1497,9 @@
+ 	list_for_each_entry(xfer, &msg->transfers, transfer_list) {
+ 		trace_spi_transfer_start(msg, xfer);
+ 
++		xfer->last_in_message_list =
++			list_is_last(&xfer->transfer_list, &msg->transfers);
++
+ 		spi_statistics_add_transfer_stats(statm, xfer, ctlr);
+ 		spi_statistics_add_transfer_stats(stats, xfer, ctlr);
+ 
+diff -ru a/include/linux/spi/spi.h b/include/linux/spi/spi.h
+--- a/include/linux/spi/spi.h	2023-12-20 18:00:29.000000000 +0200
++++ b/include/linux/spi/spi.h	2026-10-01 01:19:56.699016301 +0300
+@@ -988,6 +988,10 @@
+ 
+ 	struct list_head transfer_list;
+ 
++#ifdef CONFIG_ARCH_CNS3XXX
++	unsigned	last_in_message_list;
++#endif
++
+ #define SPI_TRANS_FAIL_NO_START	BIT(0)
+ 	u16		error;
+ };
+--- a/arch/arm/include/asm/smp_twd.h	2023-12-20 18:00:29.000000000 +0200
++++ b/arch/arm/include/asm/smp_twd.h	2026-10-01 01:33:47.605554175 +0300
+@@ -19,4 +19,20 @@
+ #define TWD_TIMER_CONTROL_PERIODIC	(1 << 1)
+ #define TWD_TIMER_CONTROL_IT_ENABLE	(1 << 2)
+ 
++#include <linux/ioport.h>
++
++struct twd_local_timer {
++	struct resource	res[2];
++};
++
++#define DEFINE_TWD_LOCAL_TIMER(name,base,irq)	\
++struct twd_local_timer name __initdata = {	\
++	.res	= {				\
++		DEFINE_RES_MEM(base, 0x10),	\
++		DEFINE_RES_IRQ(irq),		\
++	},					\
++};
++
++int twd_local_timer_register(struct twd_local_timer *);
++
+ #endif
+--- a/arch/arm/kernel/smp_twd.c	2023-12-20 18:00:29.000000000 +0200
++++ b/arch/arm/kernel/smp_twd.c	2026-10-01 01:46:24.067547222 +0300
+@@ -313,6 +313,20 @@
+ 	return err;
+ }
+ 
++int __init twd_local_timer_register(struct twd_local_timer *tlt)
++{
++	if (twd_base || twd_evt)
++		return -EBUSY;
++
++	twd_ppi	= tlt->res[1].start;
++
++	twd_base = ioremap(tlt->res[0].start, resource_size(&tlt->res[0]));
++	if (!twd_base)
++		return -ENOMEM;
++
++	return twd_local_timer_common_register(NULL);
++}
++
+ static int __init twd_local_timer_of_register(struct device_node *np)
+ {
+ 	int err;
+diff -ru a/arch/arm/mach-cns3xxx/seagate.c b/arch/arm/mach-cns3xxx/seagate.c
+--- a/arch/arm/mach-cns3xxx/seagate.c	2026-10-01 01:19:56.000000000 +0300
++++ b/arch/arm/mach-cns3xxx/seagate.c	2026-10-01 19:00:37.000000000 +0300
+@@ -724,7 +724,12 @@
+ 
+ static void __init cns3420_init(void)
+ {
+-	cns3xxx_l2x0_init();
++	/*
++	 * cns3xxx_l2x0_init() is registered as an arch_initcall (see core.c) and
++	 * runs on its own; calling it from here too would initialise the L2 cache
++	 * twice. tommy's port drops the explicit board-file call for the same
++	 * reason, so leave it out.
++	 */
+ 
+ 	printk(KERN_INFO "CNS3420 Kernel specific features enabled: "
+ #ifdef CONFIG_ARM_64KB_MMU_PAGE_SIZE_SUPPORT
+diff -ru a/drivers/ata/ahci_platform.c b/drivers/ata/ahci_platform.c
+--- a/drivers/ata/ahci_platform.c	2023-12-20 18:00:29.000000000 +0200
++++ b/drivers/ata/ahci_platform.c	2026-10-02 19:00:00.000000000 +0300
+@@ -36,6 +36,21 @@
+ 	.port_ops	= &ahci_platform_ops,
+ };
+ 
++/*
++ * On the Cavium CNS3xxx the standard AHCI softreset does not bring a device
++ * ready on the second port (the Business Storage 2-Bay USM slot, ata2): the
++ * link is "slow to respond" and softreset fails until libata gives up, even
++ * though U-Boot and the first port work. ahci_pmp_retry_srst_ops retries the
++ * soft reset and falls back to a COMRESET/hardreset, which is what makes that
++ * port come up. This mirrors tommy79's 4.4 cns3xxx port.
++ */
++static const struct ata_port_info cns3xxx_port_info = {
++	.flags		= AHCI_FLAG_COMMON,
++	.pio_mask	= ATA_PIO4,
++	.udma_mask	= ATA_UDMA6,
++	.port_ops	= &ahci_pmp_retry_srst_ops,
++};
++
+ static struct scsi_host_template ahci_platform_sht = {
+ 	AHCI_SHT(DRV_NAME),
+ };
+@@ -63,6 +78,10 @@
+ 	if (!port)
+ 		port = &ahci_port_info;
+ 
++	/* CNS3xxx needs the softreset-retry/hardreset-fallback ops (ata2/USM). */
++	if (IS_ENABLED(CONFIG_ARCH_CNS3XXX))
++		port = &cns3xxx_port_info;
++
+ 	rc = ahci_platform_init_host(pdev, hpriv, port,
+ 				     &ahci_platform_sht);
+ 	if (rc)

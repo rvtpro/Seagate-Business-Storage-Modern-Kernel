@@ -1,0 +1,55 @@
+cns3xxx: enlarge the kernel stack to 16 KB on 4K-page builds.
+
+This ARM11 MPCore uses THREAD_SIZE_ORDER 1 on 4K pages, i.e. a 2-page / 8 KB
+kernel stack per thread. That is very tight: a deep call chain overflowed it on
+the board and panicked, with the stack protector already disabled (which was the
+first mitigation, see tech.md section 2).
+
+Observed on the board, intermittently during
+systemd start:
+
+  Insufficient stack space to handle exception!
+  Task stack:     [0xc4488000..0xc448a000]      (8 KB)
+  Internal error: kernel stack overflow: 0 [#1] SMP ARM
+  CPU: 0 PID: 1001 Comm: grep
+  PC is at __dabt_svc / LR is at check_and_switch_context
+
+The overflow hits at context-switch time (check_and_switch_context), which is the
+classic symptom of simply running out of the 8 KB stack, not of any one runaway
+function. maxcpus does not help - the stack is per-thread, so limiting CPUs
+changes nothing here; that knob is only relevant to the unrelated poweroff
+RCU-stall.
+
+Raise THREAD_SIZE_ORDER from 1 to 2 on the 4K-page, non-KASAN branch -> a 4-page
+/ 16 KB stack. Cost is ~8 KB extra per kernel thread, negligible with 512 MB RAM.
+The other two branches are deliberately left alone:
+  * CONFIG_ARM_64KB_MMU_PAGE_SIZE_SUPPORT keeps order 0, which is already a 64 KB
+    stack (one 64 KB page);
+  * CONFIG_KASAN already uses order 2.
+CONFIG_VMAP_STACK stays enabled: it does not change the size but keeps the guard
+page that turned the previous silent corruption into the clean report above.
+
+Not yet re-verified on the board; the intent is to stop the intermittent
+kernel-stack-overflow panics seen during service start.
+
+--- a/arch/arm/include/asm/thread_info.h
++++ b/arch/arm/include/asm/thread_info.h
+@@ -23,7 +23,17 @@
+  */
+ #define THREAD_SIZE_ORDER	2
+ #else
+-#define THREAD_SIZE_ORDER	1
++/*
++ * CNS3420 (Seagate Business Storage): the default 4K-page order of 1 gives an
++ * 8 KB kernel stack, which is too tight for this ARM11 under deep call chains.
++ * A systemd service running "grep" overflowed it in check_and_switch_context at
++ * context-switch time and panicked ("Insufficient stack space to handle
++ * exception! / kernel stack overflow"), even
++ * with the stack protector already disabled (see tech.md section 2). Bump the
++ * 4K-page order to 2 (16 KB stack). VMAP_STACK stays on as the guard page.
++ * The 64K-page branch above keeps order 0 (a 64 KB stack already).
++ */
++#define THREAD_SIZE_ORDER	2
+ #endif
+ #endif /* CONFIG_ARM_64KB_MMU_PAGE_SIZE_SUPPORT */
+ #define THREAD_SIZE		(PAGE_SIZE << THREAD_SIZE_ORDER)

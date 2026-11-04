@@ -1,0 +1,165 @@
+cns3xxx: add the on-chip I2C bus driver and register the board's I2C devices.
+cns3xxx: register the SoC I2C controller and the ADT7473 sensor.
+
+Without this the fan and temperature sensor are unreachable. The ADT7473
+(fan/temperature monitor, i2c-0 0x2e) hangs off the SoC TWI/I2C controller.
+
+The I2C bus driver itself (drivers/i2c/busses/i2c-cns3xxx.c) ships as a new
+source file in new-files/, ported from the stock 2.6.35 source in
+stock/linux-patches/1315-support-I2C.patch. This patch only wires it in: the
+Kconfig/Makefile entries and the board-file registration of the I2C devices.
+
+(The i2c-cns3xxx.c file used to be created by this patch; it was moved into
+new-files/ when the fork was restructured so that new source files live
+alongside the upstream new-files rather than inside a patch.)
+
+Driver port notes (register programming is unchanged from the SDK; only the
+kernel glue was modernised for 6.1):
+  - headers: the SDK pulled register and PM symbols from <mach/misc.h>,
+    <mach/pm.h>, <mach/cns3xxx.h>. In 6.1 they all live in
+    <linux/platform_data/cns3xxx.h>, which is also where core.c builds the
+    iotable, so CNS3XXX_SSP_BASE_VIRT (0xFFF10000) is actually mapped - the
+    register pokes work. This follows the steering rule to include the
+    platform_data header, not the stale mach/cns3xxx.h;
+  - the clock-gate-off helper is cns3xxx_pwr_clk_dis() in this tree, not the
+    SDK's cns3xxx_pwr_clk_disable(); the symbol already exists and is exported,
+    so the SDK's pm.c/pm.h additions in 1315 are not needed and are dropped;
+  - __devinit/__devexit removed; .suspend/.resume moved to SIMPLE_DEV_PM_OPS
+    (both no-ops, as in the SDK); module_platform_driver() replaces the explicit
+    init/exit;
+  - pin muxing uses HAL_MISC_ENABLE_I2C_PINS() (muxes GPIOB[12]=SCL,
+    GPIOB[13]=SDA, pins confirmed by stock patch 1573). The SDK's later switch to
+    cns3xxx_sharepin_request_array() (1573) is not used - that API is absent in
+    this tree;
+  - the dead #if 0 multi-message block from the SDK ISR is dropped.
+
+Board registration (seagate.c, not cns3420vb.c): our build is
+MACH_SEAGATE_CENTRAL, so seagate.c is the compiled board file. bertofurth's
+cns3420vb.c already registers the controller and the ADT7473, but that file is
+only built for MACH_CNS3420VB, so the registration has to be added here. The
+24c16 EEPROM entry mirrors the stock board file and is harmless if the chip is
+absent. Everything is guarded by CONFIG_I2C_CNS3XXX so a build without the
+driver is unchanged.
+
+Verified on the board: i2c-0 comes up,
+the ADT7473 is probed ("adt7473 0-002e: ADT7473 device") and appears as hwmon0
+with a working pwm1, and fancontrol drives the fan from it.
+
+--- a/arch/arm/mach-cns3xxx/seagate.c
++++ b/arch/arm/mach-cns3xxx/seagate.c
+@@ -27,6 +27,7 @@
+ #include <linux/mtd/mtd.h>
+ #include <linux/mtd/physmap.h>
+ #include <linux/mtd/partitions.h>
++#include <linux/i2c.h>
+ #include <linux/usb/ehci_pdriver.h>
+ #include <linux/usb/ohci_pdriver.h>
+ #include <linux/spi/spi.h>
+@@ -758,6 +759,52 @@
+ #endif /* CONFIG_CNS3XXX_FAKE_SGNOTIFY_NODE */
+ 
+ /*
++ * I2C
++ *
++ * The SoC TWI/I2C controller lives in the SPI/PCM/I2C block at
++ * CNS3XXX_SSP_BASE + 0x20. Its driver (CONFIG_I2C_CNS3XXX) is only built on this
++ * board; upstream mach-cns3xxx ships the Kconfig/Makefile hooks but not the
++ * driver itself, which we add back from the Cavium SDK (shipped in new-files/).
++ *
++ * The only device on bus 0 we care about is the ADT7473 fan/temperature monitor
++ * at 0x2e. Registering it as "adt7473" lets the adt7475 hwmon driver bind and
++ * expose pwm1/temp*_input, which userspace fancontrol then drives. The 24c16
++ * EEPROM entry mirrors the stock board file; it is harmless if absent.
++ *
++ * bertofurth's cns3420vb.c has the same registration, but that board file is
++ * only compiled for MACH_CNS3420VB; our build is MACH_SEAGATE_CENTRAL, so the
++ * registration has to live here too.
++ */
++static struct i2c_board_info __initdata cns3xxx_i2c_devices[] = {
++	{
++		I2C_BOARD_INFO("24c16", 0x50),
++	},
++#if defined(CONFIG_SENSORS_ADT7475)
++	{
++		I2C_BOARD_INFO("adt7473", 0x2e),
++	},
++#endif
++};
++
++static struct resource cns3xxx_i2c_resource[] = {
++	[0] = {
++		.start	= CNS3XXX_SSP_BASE + 0x20,
++		.end	= CNS3XXX_SSP_BASE + 0x3f,
++		.flags	= IORESOURCE_MEM,
++	},
++	[1] = {
++		.start	= IRQ_CNS3XXX_I2C,
++		.flags	= IORESOURCE_IRQ,
++	},
++};
++
++static struct platform_device cns3xxx_i2c_controller_device = {
++	.name		= "cns3xxx-i2c",
++	.num_resources	= 2,
++	.resource	= cns3xxx_i2c_resource,
++};
++
++/*
+  * Initialization
+  */
+ static struct platform_device *cns3420_pdevs[] __initdata = {
+@@ -773,6 +820,9 @@
+ 	&cns3xxx_usb_ehci_device,
+ 	&cns3xxx_usb_ohci_device,
+ 	&seagate_net_device,
++#ifdef CONFIG_I2C_CNS3XXX
++	&cns3xxx_i2c_controller_device,
++#endif
+ };
+ 
+ struct proc_dir_entry *cns3xxx_proc_dir;
+@@ -851,6 +901,11 @@
+         spi_register_board_info(cns3xxx_spi_devices,
+ 				ARRAY_SIZE(cns3xxx_spi_devices));
+ 
++#ifdef CONFIG_I2C_CNS3XXX
++	i2c_register_board_info(0, cns3xxx_i2c_devices,
++				ARRAY_SIZE(cns3xxx_i2c_devices));
++#endif
++
+ 	pm_power_off = cns3xxx_power_off;
+ 
+ 	cns3xxx_proc_dir = proc_mkdir("cns3xxx", NULL);
+diff -ru linux-6.1.69/drivers/i2c/busses/Kconfig linux-6.1.69-new/drivers/i2c/busses/Kconfig
+--- linux-6.1.69/drivers/i2c/busses/Kconfig	2023-12-20 18:00:29.000000000 +0200
++++ linux-6.1.69-new/drivers/i2c/busses/Kconfig	2026-10-01 01:19:56.685506183 +0300
+@@ -514,6 +514,18 @@
+ 	  This driver can also be built as a module.  If so, the module
+ 	  will be called i2c-cbus-gpio.
+ 
++config I2C_CNS3XXX
++	tristate "Cavium CNS3xxx I2C driver"
++	depends on ARCH_CNS3XXX
++	help
++	  Support for Cavium CNS3xxx I2C controller driver.
++
++	  This driver can also be built as a module.  If so, the module
++	  will be called i2c-cns3xxx.
++
++	  Please note that this driver might be needed to bring up other
++	  devices such as Cavium CNS3xxx Ethernet.
++
+ config I2C_CPM
+ 	tristate "Freescale CPM1 or CPM2 (MPC8xx/826x)"
+ 	depends on CPM1 || CPM2
+diff -ru linux-6.1.69/drivers/i2c/busses/Makefile linux-6.1.69-new/drivers/i2c/busses/Makefile
+--- linux-6.1.69/drivers/i2c/busses/Makefile	2023-12-20 18:00:29.000000000 +0200
++++ linux-6.1.69-new/drivers/i2c/busses/Makefile	2026-10-01 01:19:56.687528262 +0300
+@@ -143,6 +143,7 @@
+ obj-$(CONFIG_I2C_ACORN)		+= i2c-acorn.o
+ obj-$(CONFIG_I2C_BCM_KONA)	+= i2c-bcm-kona.o
+ obj-$(CONFIG_I2C_BRCMSTB)	+= i2c-brcmstb.o
++obj-$(CONFIG_I2C_CNS3XXX)	+= i2c-cns3xxx.o
+ obj-$(CONFIG_I2C_CROS_EC_TUNNEL)	+= i2c-cros-ec-tunnel.o
+ obj-$(CONFIG_I2C_ELEKTOR)	+= i2c-elektor.o
+ obj-$(CONFIG_I2C_ICY)		+= i2c-icy.o

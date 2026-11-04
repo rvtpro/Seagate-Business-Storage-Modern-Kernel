@@ -1,0 +1,141 @@
+rtc-cns3xxx: deliver alarm interrupts to the RTC core (fixes hwclock -r)
+
+"hwclock -r" fails on the board with
+  hwclock: select() to /dev/rtc0 to wait for clock tick timed out
+(logs/srn02d-rtc-1.log). hwclock enables update interrupts (RTC_UIE_ON) and
+waits for the next one to read the time on the second edge. The RTC core
+implements them with a periodic rtc_timer on top of the driver's alarm:
+set_alarm(now + 1 s), and on the alarm IRQ rtc_update_irq() -> irqwork
+expires the timer, wakes the reader and re-arms the next second.
+
+The alarm itself fires, but the core never hears about it. probe calls
+cns3xxx_rtc_open(), which requests the IRQ with platform_get_drvdata() as
+dev_id, before the rtc device is allocated and before platform_set_drvdata()
+(that was the last line of probe). dev_id is therefore NULL, the handler
+passes NULL to rtc_update_irq(), and rtc_update_irq() returns immediately
+(IS_ERR_OR_NULL). So every core alarm timer is lost: UIE times out, and the
+aie_timer of an rtcwake alarm is never expired. Wake from suspend still
+works because it only needs the hardware line (doze, patches 0011/0015).
+
+Changes:
+- allocate the rtc device and set drvdata before requesting the IRQ;
+- add .alarm_irq_enable, so the core can also switch the alarm off
+  (rtc_alarm_disable() when no timer is left, RTC_AIE_OFF). Before, it
+  could only ever arm it, and a stale alarm from a removed timer would still
+  fire;
+- call enable_irq_wake() once instead of on every set_alarm: with working UIE
+  set_alarm runs every second and each call grew the IRQ's wake depth.
+
+rtc_update_irq() does pm_stay_awake() and rtc_timer_do_work() always ends
+with pm_relax(), so delivering the IRQ is balanced and does not reintroduce
+the stuck cns3xxx-rtc wakeup source fixed in 0012.
+--- a/drivers/rtc/rtc-cns3xxx.c
++++ b/drivers/rtc/rtc-cns3xxx.c
+@@ -106,6 +106,7 @@
+ static struct rtc_time set_alarm_tm;
+ static struct proc_dir_entry * rtc_proc_entry;
+ static int pm_state;
++static bool cns3xxx_rtc_wake_enabled;
+ static struct device *device;	 
+ 
+ static int cns3xxx_rtc_gettime(struct device *dev, struct rtc_time *rtc_tm);
+@@ -547,12 +548,13 @@
+ 	pm_state = ON_MODE;
+ 	spin_unlock(&rtc_lock);
+ 
+-#if 1
+-	if (alarm->enabled)
+-		enable_irq_wake(cns3xxx_rtc_alarmno);
+-	else
+-		disable_irq_wake(cns3xxx_rtc_alarmno);
+-#endif
++	/*
++	 * Mark the alarm IRQ as a wake source once. set_alarm now runs every
++	 * second while update interrupts are on, and an enable_irq_wake() per
++	 * call would only grow the IRQ's wake depth without bound.
++	 */
++	if (!cns3xxx_rtc_wake_enabled && !enable_irq_wake(cns3xxx_rtc_alarmno))
++		cns3xxx_rtc_wake_enabled = true;
+ 	return 0;
+ }
+ 
+@@ -597,7 +599,31 @@
+ }
+ #endif /* FIXME_RTC_CNS3XXX_IRQ_NOT_IMPLEMENTED */
+ 
++/*
++ * Lets the RTC core switch the hardware alarm on and off (rtc_alarm_disable()
++ * when the last rtc_timer is gone, RTC_AIE_ON/OFF). Without it the core could
++ * only ever arm the alarm, and an alarm left over from a removed timer (e.g.
++ * after RTC_UIE_OFF) would still fire later.
++ */
++static int cns3xxx_rtc_alarm_irq_enable(struct device *dev, unsigned int enabled)
++{
++	unsigned long ctrl;
++
++	spin_lock_irq(&rtc_lock);
++	ctrl = readl(cns3xxx_rtc_base + RTC_CTRL_OFFSET);
++	if (enabled) {
++		ctrl |= RTC_MATCH_ALARM_INTC_EN;
++	} else {
++		ctrl &= ~RTC_MATCH_ALARM_INTC_EN;
++		writeb(RTC_INTR_STATUS_ALARM, cns3xxx_rtc_base + RTC_INTR_STS_OFFSET);
++	}
++	writel(ctrl, cns3xxx_rtc_base + RTC_CTRL_OFFSET);
++	spin_unlock_irq(&rtc_lock);
++	return 0;
++}
++
+ static const struct rtc_class_ops cns3xxx_rtcops = {
++	.alarm_irq_enable = cns3xxx_rtc_alarm_irq_enable,
+ 	.ioctl		= cns3xxx_rtc_ioctl,
+ 	.read_time	= cns3xxx_rtc_gettime,
+ 	.set_time	= cns3xxx_rtc_settime,
+@@ -669,6 +695,24 @@
+ 	writel(0, cns3xxx_rtc_base + RTC_CTRL_OFFSET);
+ 	writeb(RTC_INTR_STATUS_ALARM, cns3xxx_rtc_base + RTC_INTR_STS_OFFSET);
+ 
++	/*
++	 * Allocate the rtc device and publish it as drvdata BEFORE the IRQ is
++	 * requested: cns3xxx_rtc_open() passes platform_get_drvdata() as the
++	 * dev_id, and the handler hands it to rtc_update_irq(). With drvdata
++	 * still NULL, rtc_update_irq() silently returned on every alarm, so the
++	 * RTC core never saw an interrupt: update interrupts (RTC_UIE_ON, used
++	 * by "hwclock -r" to wait for the second edge) timed out in select(),
++	 * and core alarm timers were never expired. Wake from suspend still
++	 * worked because it does not need the core to see the IRQ.
++	 */
++	rtc = devm_rtc_allocate_device(&dev->dev);
++	if (IS_ERR(rtc)) {
++		dev_err(&dev->dev, "cannot attach rtc\n");
++		ret = PTR_ERR(rtc);
++		goto err_nores;
++	}
++	platform_set_drvdata(dev, rtc);
++
+ 	cns3xxx_rtc_open(&dev->dev);
+ 
+ 	/* first, disable RTC and initial RTC alarm registers */
+@@ -687,13 +731,7 @@
+ #else
+ 	writel(ctrl | RTC_ENABLE | RTC_ACCESS_CMD | RTC_DEFUALT_DIGI_TRIM, cns3xxx_rtc_base + RTC_CTRL_OFFSET);
+ #endif
+-	/* register RTC */	
+-	rtc = devm_rtc_allocate_device(&dev->dev);
+-	if (IS_ERR(rtc)) {
+-		dev_err(&dev->dev, "cannot attach rtc\n");
+-		ret = PTR_ERR(rtc);
+-		goto err_nores;
+-	}
++	/* register RTC (allocated above, before the IRQ) */
+ 	rtc->ops = &cns3xxx_rtcops;
+ 
+ 	/*
+@@ -731,7 +769,6 @@
+ 	}
+ #endif
+ 	cns3xxx_rtc_proc_init();
+-	platform_set_drvdata(dev, rtc);
+ 
+ 	return 0;
+ 

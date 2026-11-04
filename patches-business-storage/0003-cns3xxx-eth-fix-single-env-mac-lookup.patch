@@ -1,0 +1,181 @@
+Make the single-environment MAC lookup in cns3xxx_eth actually work.
+
+This is the !CIRRUS_DUAL_MTD_ENV branch, which upstream marks as untested because
+the Seagate Central does not use it. Five problems on the Business Storage 2-Bay:
+
+1. MTD_READ() calls mtd->read() directly. That function pointer was removed from
+   struct mtd_info long ago; the wrapper mtd_read() must be used instead. Without
+   this the kernel does not compile at all with CONFIG_CIRRUS_DUAL_MTD_ENV=n.
+
+2. PARTITION_NAME was "UBootEnv". On this board the MTD partition is called
+   "SPI-UBootEnv" (0x30000, 64 KB), so get_mtd_device_nm() never found it.
+   Confirmed working on the board: the partition is found and the environment is
+   read - the panic stack in the log below still holds "ethaddr0=" and
+   "00:10:75:36:8A:D6".
+
+3. MTD_READ_LEN was 1024. fmg_get() only searches the bytes it read, and in the
+   factory environment of this unit "ethaddr0=" sits at offset 506 - inside 1024,
+   but with very little margin. Anything appended to the environment (for example
+   a netboot_cmd used to autoboot a custom kernel) can push it out of range and
+   silently bring eth0 up with a random MAC again. 4096 gives comfortable headroom
+   at the cost of a 4 KB static buffer.
+
+4. fmg_get() overflows its own output buffer, which is fatal with
+   CONFIG_FORTIFY_SOURCE=y. Verified on the board:
+
+     detected buffer overflow in __fortify_strlen
+     kernel BUG at lib/string_helpers.c:1027!
+     fortify_panic from fmg_get+0x154/0x178
+     fmg_get from eth_init_one+0x61c/0x888
+
+   ethaddr[] is 12 bytes and a MAC with the colons stripped is exactly 12
+   characters, so the loop
+
+     for(j=0;j<17;j++){if(tmp_str[j]!=':'){sprintf(ethaddr,"%s%c",ethaddr,tmp_str[j]);}}
+     *ret_len = strlen(ethaddr);
+
+   writes a 13th byte (the NUL of the last sprintf) past the end of the array,
+   leaves it unterminated, and then calls strlen() on it. Fortified strlen sees
+   strnlen(p, 12) == 12 == sizeof(p) and calls BUG(). The self-referencing
+   sprintf is also undefined behaviour (overlapping source and destination) and
+   needlessly slow.
+
+   Rewritten to fill the buffer by index and return the length directly, which is
+   what the working CIRRUS_DUAL_MTD_ENV branch of the same function already does -
+   that branch never calls strlen() on ethaddr[], which is why it survives
+   FORTIFY_SOURCE with the same 12-byte buffer.
+
+   Two hardening changes come with it: the search no longer lets the 17-byte
+   memcpy run past the end of mtd_str, and a value that does not yield exactly 12
+   hex characters is rejected instead of being handed to mac_str_to_int(). The
+   latter matters because the caller passes an uninitialised u8 mac_int[ETH_ALEN]
+   (eth_init_one, "u8 mac_int[6]"): a short value left it partly uninitialised
+   (random MAC), and a value with no colons made mac_str_to_int() write 8 bytes
+   into those 6.
+
+5. init_mtd_env() ignored the result of the read and always returned 0. It
+   neither checked mtd_read()'s return value nor retlen, and it never dropped the
+   reference taken by get_mtd_device_nm(). A failed or short read therefore left
+   mtd_str empty while still reporting success: fmg_get() then found no
+   "ethaddr0=", eth0 came up with a random MAC, and there was no hint why. This
+   actually bit us: a unit whose u-boot environment had lost ethaddr0/ethaddr1
+   (corrupted env) booted with a random 02:xx MAC and the only clue was its
+   absence, since the code claimed the read was fine. Now the return value (0 or
+   -EUCLEAN, which just means corrected bitflips) and retlen == MTD_READ_LEN are
+   checked, the mtd reference is released with put_mtd_device(), and on failure
+   init_mtd_env() returns non-zero so the caller keeps plat->hwaddr and logs a
+   warning instead of silently using a random address. (No retry loop: the one
+   observed failure was a genuinely empty env, not an early-boot timing race.)
+
+Verified against the environment dump taken from this unit (docs/uboot-env-mtd1.bin):
+  ethaddr=  at 462, ethaddr0= at 506, ethaddr1= at 533, 726 bytes in use.
+
+--- a/drivers/net/ethernet/cavium/cns3xxx_eth.c
++++ b/drivers/net/ethernet/cavium/cns3xxx_eth.c
+@@ -426,43 +426,70 @@
+  * the configuration used on the Seagate Central. It's only left
+  * here for reference purposes in case someone needs it.
+  */
+-#define MTD_READ(mtd, args...) (*(mtd->read))(mtd, args)
++#define MTD_READ(mtd, args...) mtd_read(mtd, args)
+ 
+ #ifdef CONFIG_CNS3XXX_MAC_IN_SPI_FLASH
+ #define ENV_OFFSET 0x30000
+ #define PARTITION_NAME "SPI-UBoot"      /* refer to cns3xxx_spi_flash_partitions */
+ #else
+ #define ENV_OFFSET 0x0
+-#define PARTITION_NAME "UBootEnv"
++#define PARTITION_NAME "SPI-UBootEnv"
+ #endif
+ 
+-#define MTD_READ_LEN 1024
++#define MTD_READ_LEN 4096
+ 
+-static char mtd_str[MTD_READ_LEN], ethaddr[12]={0};
++/* 12 hex digits of a MAC with the colons stripped, plus the NUL */
++#define ETHADDR_STR_LEN 12
++static char mtd_str[MTD_READ_LEN], ethaddr[ETHADDR_STR_LEN + 1]={0};
+ 
+ static int init_mtd_env(void)
+ {
+     struct mtd_info *mtd;
+     size_t retlen=0;
++    int ret;
+ 
+     mtd = get_mtd_device_nm(PARTITION_NAME);
+ 
+     if (IS_ERR(mtd)) { return -ENODEV; }
+ 
+-    MTD_READ(mtd, ENV_OFFSET, MTD_READ_LEN, &retlen, mtd_str);
++    /*
++     * Check the read instead of assuming it worked. The original code ignored
++     * both the return value and retlen and always returned 0, so a failed or
++     * short read left mtd_str empty while still telling the caller "env read
++     * OK" - fmg_get() then found no "ethaddr0=" and eth0 came up with a random
++     * MAC with no hint why. On failure return non-zero so the caller keeps
++     * plat->hwaddr, and say so. -EUCLEAN just means corrected bitflips, the
++     * data is still valid. Also drop the reference get_mtd_device_nm() took.
++     */
++    ret = mtd_read(mtd, ENV_OFFSET, MTD_READ_LEN, &retlen, mtd_str);
++    put_mtd_device(mtd);
++
++    if ((ret != 0 && ret != -EUCLEAN) || retlen != MTD_READ_LEN) {
++	printk(KERN_WARNING
++	       "cns3xxx_eth: reading u-boot env from \"%s\" failed "
++	       "(ret=%d, retlen=%zu); keeping platform MAC\n",
++	       PARTITION_NAME, ret, retlen);
++	return -EIO;
++    }
+ 
+     return 0;
+ }
+ 
+ int fmg_get(const char *name, int *ret_len)
+ {
+-    int i,j,x,z;
+-    int nlen = strlen(name);
++    int i,j,x,z,nlen;
+     char tmp_str[20];
+ 
+-    memset(ethaddr,0x0,12);
++    if (NULL == name || NULL == ret_len)
++	return -1;
++    nlen = strlen(name);
++    /* the value is read as a fixed 17-byte window, keep it inside mtd_str */
++    if (nlen <= 0 || nlen + 17 > MTD_READ_LEN)
++	return -1;
++
++    memset(ethaddr,0x0,sizeof(ethaddr));
+ 
+-    for(i=0;i<MTD_READ_LEN-nlen;i++) {
++    for(i=0;i<=MTD_READ_LEN-nlen-17;i++) {
+ 	z=0;
+ 	for(x=0;x<nlen;x++){if(mtd_str[i+x]==name[x]){z++;}}
+ 	/* printk("z = %d , nlen = %d\n",z,nlen); */
+@@ -470,8 +497,24 @@
+ 	    memcpy(tmp_str,mtd_str+i+nlen,17);
+ 	    tmp_str[17] = '\0';
+ 	    /* printk("tmp_str = [%s]\n",tmp_str); */
+-	    for(j=0;j<17;j++){if(tmp_str[j]!=':'){sprintf(ethaddr,"%s%c",ethaddr,tmp_str[j]);}}
+-	    *ret_len = strlen(ethaddr); 
++	    /*
++	     * Strip the colons by index. The original code did this with a
++	     * self-referencing sprintf() into a buffer with no room for the
++	     * terminator, which trips CONFIG_FORTIFY_SOURCE and BUGs.
++	     */
++	    j=0;
++	    for(x=0;x<17 && j<ETHADDR_STR_LEN;x++){
++		if(tmp_str[x]!=':'){ethaddr[j++]=tmp_str[x];}
++	    }
++	    ethaddr[j] = '\0';
++	    /*
++	     * The caller feeds this straight to mac_str_to_int() with an
++	     * uninitialised u8[ETH_ALEN], so refuse anything that is not a
++	     * full MAC rather than producing a random or overlong one.
++	     */
++	    if (j != ETHADDR_STR_LEN)
++		return -1;
++	    *ret_len = j;
+ 	    return 0;
+ 	}
+     }

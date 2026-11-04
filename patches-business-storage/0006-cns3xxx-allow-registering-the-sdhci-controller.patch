@@ -1,0 +1,105 @@
+cns3xxx: allow the on-chip SDHCI controller to be registered.
+
+CONFIG_MMC_SDHCI_CNS3XXX=y builds the driver, but on this machine nothing ever
+binds to it and mmcblk0 never appears. Verified on the board, see
+the sdhci core registers and then
+nothing follows:
+
+  [    3.010000] sdhci: Secure Digital Host Controller Interface driver
+  [    3.030000] sdhci: Copyright(c) Pierre Ossman
+  [    3.050000] sdhci-pltfm: SDHCI platform and OF driver helper
+  [    3.060000] CNS3XXX LEDs GPIO driver
+
+The reason is in the board file, not in the driver. seagate.c guards the call
+that creates the platform device with
+
+  #ifndef CONFIG_MACH_SEAGATE_CENTRAL
+  ...
+  cns3xxx_sdhci_init();
+  #endif
+
+and seagate.c is only compiled when CONFIG_MACH_SEAGATE_CENTRAL=y, so the block is
+dead code in every build that can reach it. Without platform_device_register() the
+driver has nothing to probe. Incidentally that is also why the KERN_WARN typo in
+there (the macro is KERN_WARNING) never broke a build; it is fixed here because the
+code becomes live.
+
+The reason upstream disabled it is real but board-specific. cns3xxx_sdhci_init()
+muxes the MMC/SD signals onto pins shared with GPIOA (MISC + 0x14 |= 0x1fff0004),
+and on the Seagate Central Single Bay that disables the SoC USB controllers, which
+are its only USB ports.
+
+On the Business Storage 2-Bay that trade does not exist: the two external ports are
+an ASMedia ASM1042 behind PCIe, and the SoC EHCI/OHCI pins are not routed to any
+connector - confirmed on the board, plugging a stick into either port with a kernel
+built without CONFIG_PCI produces nothing at all in dmesg. Meanwhile the internal SD
+card is where both stock kernels and the stock squashfs rootfs live, and U-Boot
+itself boots from it with "mmcinit; ext2load mmc 0:2 ... uImage", so the pins are
+already muxed for MMC before Linux starts. The stock 2.6.35 kernel uses mmcblk0.
+
+Rather than flipping the condition, this adds an explicit CNS3XXX_SDHCI option that
+defaults to n, so the Seagate Central behaviour is unchanged and the 2-Bay can opt
+in. scripts/build-kernel.sh sets it.
+
+Not yet verified on the board: whether sdhci-cns3xxx actually probes on this SoC in
+6.1, and whether the pin muxing costs anything else here (LEDs, buttons and the
+st7066 LCD also sit on GPIO). Reverting is a reboot with the option off; nothing is
+written to the card by this change.
+
+diff -ur a/arch/arm/mach-cns3xxx/Kconfig b/arch/arm/mach-cns3xxx/Kconfig
+--- a/arch/arm/mach-cns3xxx/Kconfig
++++ b/arch/arm/mach-cns3xxx/Kconfig
+@@ -39,6 +39,25 @@
+ 	  This is a platform with an on-board ARM11 MPCore and has support
+ 	  for USB, USB-OTG, MMC/SD/SDIO, SATA, PCI-E, etc.
+ 
++config CNS3XXX_SDHCI
++        bool "Register the on-chip SDHCI controller"
++	depends on MACH_SEAGATE_CENTRAL
++	default n
++	help
++	  Register the CNS3XXX SDHCI platform device so the internal SD card
++	  becomes visible as mmcblk0.
++
++	  Doing so muxes the MMC/SD signals onto pins shared with GPIOA, which
++	  disables the SoC USB controllers. On the Seagate Central Single Bay
++	  those are the only USB ports, so leave this off there.
++
++	  On the Business Storage 2-Bay the external ports are an ASM1042 behind
++	  PCIe and the SoC USB pins are not routed to any connector, so there is
++	  no cost, and this is the only way to reach the internal SD card that
++	  holds the stock kernels and rootfs.
++
++	  Say N unless you know your board needs it.
++
+ config CNS3XXX_FAKE_SGNOTIFY_NODE
+         bool "Create a fake sgnotify node for Seagate Central"
+ 	depends on MACH_SEAGATE_CENTRAL
+diff -ur a/arch/arm/mach-cns3xxx/seagate.c b/arch/arm/mach-cns3xxx/seagate.c
+--- a/arch/arm/mach-cns3xxx/seagate.c
++++ b/arch/arm/mach-cns3xxx/seagate.c
+@@ -773,14 +773,18 @@
+ 	platform_add_devices(cns3420_pdevs, ARRAY_SIZE(cns3420_pdevs));
+ 
+ 	cns3xxx_ahci_init();
+-#ifndef CONFIG_MACH_SEAGATE_CENTRAL
++#ifdef CONFIG_CNS3XXX_SDHCI
+ 	/*
+-	 * Enabling sdhci seems to stop USB working on 
+-	 * Segate central due to modification of the gpio
+- 	 * shared pins. Disable for now as Seagate Central
+-	 * doesn't seem to use sdhci functionality
++	 * Enabling sdhci muxes the MMC/SD signals onto pins shared with GPIOA.
++	 * On the Seagate Central Single Bay that kills USB, which is why this used
++	 * to be compiled out unconditionally. On the Business Storage 2-Bay the
++	 * external USB ports are an ASM1042 behind PCIe and the SoC USB pins go
++	 * nowhere, so there is nothing to lose, and the internal SD card holds both
++	 * stock kernels and the stock rootfs.
+ 	 */
+-	printk (KERN_WARN "%s  NOTE : ENABLING SDHCI. THIS WILL DISABLE USB ON SEAGATE CENTRAL!!! \n", __FUNCTION__);
++	printk(KERN_WARNING
++	       "%s: enabling SDHCI; this disables SoC USB on Seagate Central\n",
++	       __func__);
+ 	cns3xxx_sdhci_init();
+ #endif
+         spi_register_board_info(cns3xxx_spi_devices,

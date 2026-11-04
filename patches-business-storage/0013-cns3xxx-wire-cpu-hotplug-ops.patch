@@ -1,0 +1,103 @@
+cns3xxx: wire the CPU hotplug ops into smp_operations (needed for suspend).
+
+Third on-board suspend attempt got past the earlier
+blockers - /sys/class/rtc/rtc0/wakealarm now exists (patch 0012) and rtcwake arms
+it - but revealed the real reason suspend never even reaches the platform .enter:
+CPU hotplug is broken on this port. The suspend core offlines the secondary CPU
+(pm_sleep_disable_secondary_cpus / "Disabling non-boot CPUs ..."), and that
+immediately fails:
+
+  Disabling non-boot CPUs ...
+  CPU1: smp_ops.cpu_die() returned, trying to resuscitate
+  WARNING ... ktime_get ... tick_nohz_idle_enter ... secondary_start_kernel
+  ...
+  Unable to handle kernel NULL pointer dereference ... tick_program_event
+  rcu: INFO: rcu_sched detected stalls on CPUs/tasks: 1-...
+  BUG: workqueue lockup ...
+
+Root cause: arch/arm/mach-cns3xxx/hotplug.c defines the shutdown routines
+(platform_cpu_kill / platform_cpu_die / platform_cpu_disable) and the Makefile
+builds hotplug.o when CONFIG_HOTPLUG_CPU=y, but platsmp.c never put them into
+struct cns3xxx_smp_ops. In this 6.1 tree struct smp_operations carries the hotplug
+callbacks as .cpu_kill/.cpu_die/.cpu_disable (arch/arm/include/asm/smp.h, under
+CONFIG_HOTPLUG_CPU), and the generic hotplug path in arch/arm/kernel/smp.c calls
+them via smp_ops.cpu_die()/cpu_kill()/cpu_disable(). With those members left NULL,
+arch_cpu_idle_dead() finds no cpu_die, so CPU1 is never actually parked in WFI -
+the kernel prints "cpu_die() returned, trying to resuscitate", CPU1 ends up in a
+half-dead state, dereferences a NULL tick device in tick_program_event, and the
+box wedges with RCU stalls and a workqueue lockup. (The old names
+platform_cpu_* are also the pre-smp_ops convention; arch/arm/kernel/smp.c even has
+its own static platform_cpu_kill/platform_cpu_disable wrappers, so the mach-level
+ones were simply dead code.)
+
+Fix (mirrors how mainline mach-cns3xxx wires hotplug):
+  - rename the three hotplug.c routines to cns3xxx_cpu_kill / cns3xxx_cpu_die /
+    cns3xxx_cpu_disable (clear ownership, no clash with the generic wrappers);
+  - add .cpu_kill/.cpu_die/.cpu_disable to cns3xxx_smp_ops in platsmp.c, under
+    CONFIG_HOTPLUG_CPU, with extern decls for the renamed routines.
+
+With this, offlining CPU1 during suspend actually parks it in the hotplug WFI
+(platform_do_lowpower waits on cns3xxx_pen_release, exactly as the secondary boot
+path releases it), so suspend can proceed to the platform .enter (patch 0011) and
+a programmed RTC alarm (patch 0012) can wake it.
+
+This also fixes plain CPU hotplug at runtime (echo 0 > /sys/devices/system/cpu/
+cpu1/online), which was equally broken before and is the same code path.
+
+Not yet verified on the board. Expected with 0010+0011+0012 and CONFIG_SUSPEND=y:
+"Disabling non-boot CPUs" succeeds, the box enters the doze WFI, and
+"rtcwake -m mem -s N" wakes it after N seconds.
+
+--- a/arch/arm/mach-cns3xxx/hotplug.c
++++ b/arch/arm/mach-cns3xxx/hotplug.c
+@@ -91,7 +91,7 @@
+ 	}
+ }
+ 
+-int platform_cpu_kill(unsigned int cpu)
++int cns3xxx_cpu_kill(unsigned int cpu)
+ {
+ 	return 1;
+ }
+@@ -101,7 +101,7 @@
+  *
+  * Called with IRQs disabled
+  */
+-void platform_cpu_die(unsigned int cpu)
++void cns3xxx_cpu_die(unsigned int cpu)
+ {
+ 	int spurious = 0;
+ 
+@@ -121,7 +121,7 @@
+ 		pr_warn("CPU%u: %u spurious wakeup calls\n", cpu, spurious);
+ }
+ 
+-int platform_cpu_disable(unsigned int cpu)
++int cns3xxx_cpu_disable(unsigned int cpu)
+ {
+ 	/*
+ 	 * we don't allow CPU 0 to be shutdown (it is still too special
+--- a/arch/arm/mach-cns3xxx/platsmp.c
++++ b/arch/arm/mach-cns3xxx/platsmp.c
+@@ -332,9 +332,21 @@
+ 	fiq_dma_flush_range(addr, addr + size);
+ }
+ 
++#ifdef CONFIG_HOTPLUG_CPU
++/* defined in hotplug.c */
++extern int cns3xxx_cpu_kill(unsigned int cpu);
++extern void cns3xxx_cpu_die(unsigned int cpu);
++extern int cns3xxx_cpu_disable(unsigned int cpu);
++#endif
++
+ struct smp_operations cns3xxx_smp_ops __initdata = {
+ 	.smp_init_cpus      = cns3xxx_smp_init_cpus,
+ 	.smp_prepare_cpus   = cns3xxx_smp_prepare_cpus,
+ 	.smp_secondary_init = cns3xxx_secondary_init,
+ 	.smp_boot_secondary = cns3xxx_boot_secondary,
++#ifdef CONFIG_HOTPLUG_CPU
++	.cpu_kill           = cns3xxx_cpu_kill,
++	.cpu_die            = cns3xxx_cpu_die,
++	.cpu_disable        = cns3xxx_cpu_disable,
++#endif
+ };

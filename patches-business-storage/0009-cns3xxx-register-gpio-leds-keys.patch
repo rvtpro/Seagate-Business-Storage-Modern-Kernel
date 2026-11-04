@@ -1,0 +1,276 @@
+cns3xxx: front-panel LEDs (leds-gpio) and buttons (gpio-keys), runtime model map.
+
+Drives the Whitney front panel through the generic leds-gpio and gpio-keys
+drivers, fed platform data from the board file (no device tree on these boards -
+MACHINE_START CNS3420VB). This merges what used to be two separate patches
+(leds-gpio and gpio-keys) because they share one registration path:
+whitney_runtime_init(), a late_initcall that reads the model (via
+whitney_detect_model() from patch 0004) and registers BOTH devices with the
+matching per-model map.
+
+LEDs. Three chassis maps, selected at runtime:
+  whitney_leds_1bay / _2bay / _4bay. Names use the "colour:function" convention
+  (blue:status, amber:status, blue:backup, amber:backup, amber:disk; four
+  amber:diskN on the 4-Bay). GPIO numbering follows gpio-cns3xxx.c: GPIOA bit N
+  == gpio N, GPIOB bit N == gpio 32+N, all active-high. Only the 2-Bay map is
+  verified on hardware; 1-Bay/4-Bay come from the stock libled tables
+  (leds_1bay/leds_4bay) and are unverified. blue:status gets the heartbeat
+  trigger; amber:disk has none (the blue disk element already blinks on activity
+  in hardware). This replaces the stock "cns3xxx_leds" platform_device when
+  CONFIG_LEDS_GPIO is set (the stock leds-cns3xxx driver is not built).
+
+Buttons. The stock out-of-tree drivers/gpio/button.c (a /dev/button misc device
+with its own ioctl/poll, a jiffies poll timer and hand-rolled short/long-press
+logic) is NOT ported: mainline gpio-keys already does debounce + interrupts, and
+gpio-cns3xxx.c provides a working irqchip. Two maps:
+  whitney_buttons_12bay (OneTouch + power + factory-default) and
+  whitney_buttons_4bay (power + factory-default; the stock 4-Bay drops OneTouch,
+  no_of_buttons = 2). Pins from the stock button.c: OneTouch GPIOA5 -> gpio 5,
+  power GPIOA6 -> gpio 6, factory-default GPIOB2 -> gpio 34; active-low
+  (IRQF_TRIGGER_FALLING). Codes: KEY_POWER (logind handles it out of the box),
+  KEY_RESTART, and KEY_COPY for the OneTouch Transfer button (there is no
+  KEY_BACKUP in this kernel). Press/hold policy is left to userspace
+  (triggerhappy / keyd / evtest). Verified on the board: all three fire with the
+  expected codes, power actually powers the unit off via gpio A7, reset reboots.
+  Note gpio 7 / gpio 38 in stock/gpio-info.txt are the power-off / reboot OUTPUT
+  lines, unrelated to these button inputs.
+
+seagate_button.o is dropped from the Makefile: bertofurth's new-files ships that
+stock button descendant and the base 0001-SC compiles it unconditionally; its
+late_initcall grabs gpio 34 before gpio-keys and makes gpio-keys fail with
+-EBUSY (observed on the board). gpio-keys is the replacement.
+
+Registration happens from whitney_runtime_init() (late_initcall), not from
+cns3420_init(): .init_machine runs before the SPI-NOR / SPI-UBootEnv MTD exists,
+so the model cannot be read there. By late_initcall the SPI/MTD stack and the
+leds-gpio/gpio-keys drivers are all up, so the devices bind immediately; the only
+effect is that the front panel appears slightly later in boot. The two devices
+are therefore no longer in cns3420_pdevs[].
+
+Guarded by CONFIG_LEDS_GPIO / CONFIG_KEYBOARD_GPIO; with both off the Seagate
+Central build is unaffected (stock cns3xxx_leds device is kept in that case).
+
+diff -ur a/arch/arm/mach-cns3xxx/Makefile b/arch/arm/mach-cns3xxx/Makefile
+--- a/arch/arm/mach-cns3xxx/Makefile
++++ b/arch/arm/mach-cns3xxx/Makefile
+@@ -6,6 +6,11 @@
+ cns3xxx-$(CONFIG_ATAGS)			+= devices.o
+ cns3xxx-$(CONFIG_PCI)			+= pcie.o
+ cns3xxx-$(CONFIG_MACH_CNS3420VB)	+= cns3420vb.o
+-cns3xxx-$(CONFIG_MACH_SEAGATE_CENTRAL)	+= seagate.o seagate_button.o
++cns3xxx-$(CONFIG_MACH_SEAGATE_CENTRAL)	+= seagate.o
++# seagate_button.c (stock /dev/button misc driver) is intentionally not built:
++# the front-panel buttons are handled by the generic gpio-keys driver via
++# platform data in seagate.c (this patch). Building both makes seagate_button's
++# late_initcall grab GPIOB(2)/gpio34 first, so gpio-keys fails with -EBUSY.
++# cns3xxx-$(CONFIG_MACH_SEAGATE_CENTRAL)	+= seagate_button.o
+ cns3xxx-$(CONFIG_SMP)              	+= platsmp.o headsmp.o cns3xxx_fiq.o
+ cns3xxx-$(CONFIG_HOTPLUG_CPU)         	+= hotplug.o
+diff -ur a/arch/arm/mach-cns3xxx/seagate.c b/arch/arm/mach-cns3xxx/seagate.c
+--- a/arch/arm/mach-cns3xxx/seagate.c
++++ b/arch/arm/mach-cns3xxx/seagate.c
+@@ -32,6 +32,9 @@
+ #include <linux/usb/ehci_pdriver.h>
+ #include <linux/usb/ohci_pdriver.h>
+ #include <linux/spi/spi.h>
++#include <linux/leds.h>
++#include <linux/input.h>
++#include <linux/gpio_keys.h>
+ #include <asm/setup.h>
+ #include <asm/mach-types.h>
+ #include <asm/mach/arch.h>
+@@ -511,6 +514,133 @@
+ }
+ __setup("whitney_model=", whitney_model_setup);
+ 
++#if defined(CONFIG_LEDS_GPIO)
++
++/* SRN01D 1-Bay - from stock leds_1bay, NOT verified on hardware */
++static struct gpio_led whitney_leds_1bay[] = {
++	{ .name = "blue:status",  .gpio = 2,  .active_low = 0,	/* GPIOA 2  */
++	  .default_trigger = "heartbeat" },
++	{ .name = "amber:status", .gpio = 3,  .active_low = 0 },	/* GPIOA 3  */
++	{ .name = "blue:backup",  .gpio = 30, .active_low = 0 },	/* GPIOA 30 */
++	{ .name = "amber:backup", .gpio = 29, .active_low = 0 },	/* GPIOA 29 */
++	{ .name = "amber:disk",   .gpio = 1,  .active_low = 0 },	/* GPIOA 1  */
++};
++
++/* SRN02D 2-Bay - verified on hardware.
++ * disk is amber-only: stock models it as a single {A0,A1} bi-state element and
++ * no single gpio lights it blue. The blue disk element is already driven in
++ * hardware by disk activity, so no trigger here. */
++static struct gpio_led whitney_leds_2bay[] = {
++	{ .name = "blue:status",  .gpio = 3,  .active_low = 0,	/* GPIOA 3  */
++	  .default_trigger = "heartbeat" },
++	{ .name = "amber:status", .gpio = 33, .active_low = 0 },	/* GPIOB 1  */
++	{ .name = "blue:backup",  .gpio = 30, .active_low = 0 },	/* GPIOA 30 */
++	{ .name = "amber:backup", .gpio = 29, .active_low = 0 },	/* GPIOA 29 */
++	{ .name = "amber:disk",   .gpio = 1,  .active_low = 0 },	/* GPIOA 1  */
++};
++
++/* SRN04D 4-Bay - from stock leds_4bay, NOT verified on hardware.
++ * No backup/OneTouch LED in the stock 4-bay table; four disk LEDs. */
++static struct gpio_led whitney_leds_4bay[] = {
++	{ .name = "blue:status",  .gpio = 3,  .active_low = 0,	/* GPIOA 3  */
++	  .default_trigger = "heartbeat" },
++	{ .name = "amber:status", .gpio = 33, .active_low = 0 },	/* GPIOB 1  */
++	{ .name = "amber:disk1",  .gpio = 0,  .active_low = 0 },	/* GPIOA 0  */
++	{ .name = "amber:disk2",  .gpio = 1,  .active_low = 0 },	/* GPIOA 1  */
++	{ .name = "amber:disk3",  .gpio = 8,  .active_low = 0 },	/* GPIOA 8  */
++	{ .name = "amber:disk4",  .gpio = 9,  .active_low = 0 },	/* GPIOA 9  */
++};
++
++/* Filled in at late_initcall time by whitney_runtime_init(). */
++static struct gpio_led_platform_data whitney_gpio_led_pdata;
++
++static struct platform_device whitney_gpio_leds_device = {
++	.name = "leds-gpio",
++	.id   = -1,
++	.dev  = { .platform_data = &whitney_gpio_led_pdata },
++};
++
++#endif /* CONFIG_LEDS_GPIO */
++
++/*
++ * Front-panel push-buttons via the generic gpio-keys driver (Whitney board
++ * family). Same story as the LEDs above: no device tree, so gpio-keys is fed
++ * platform data from the board file. Global gpio numbers follow gpio-cns3xxx.c
++ * (GPIOA bit N == gpio N, GPIOB bit N == gpio 32+N).
++ *
++ * Pins come from the stock out-of-tree driver (old drivers/gpio/button.c):
++ *   BACKUP (OneTouch) GPIOA(5)  -> gpio 5   (1-Bay / 2-Bay only)
++ *   POWER_OFF         GPIOA(6)  -> gpio 6
++ *   FACTORY_DEFAULT   GPIOB(2)  -> gpio 34
++ * The 4-Bay dropped the backup button (stock button.c: no_of_buttons = 2 for
++ * "whitney_4bay"), so SRN04D omits it here too.
++ *
++ * The buttons are active-low (stock button.c inverts the read value and uses
++ * IRQF_TRIGGER_FALLING), hence .active_low = 1. These are interrupt-driven:
++ * gpio-cns3xxx.c provides a working irqchip, so no polling is needed.
++ *
++ * Key codes: KEY_POWER is what systemd-logind watches for; the OneTouch
++ * Transfer button has no dedicated code, so KEY_COPY is used. NOT verified on
++ * hardware - confirm the gpio numbers with evtest. (gpio 7 / gpio 38 in
++ * stock/gpio-info.txt are the power-off / reboot OUTPUT lines, unrelated to
++ * these inputs; power-off output lives in core.c.)
++ */
++#if defined(CONFIG_KEYBOARD_GPIO)
++
++/* 1-Bay / 2-Bay: OneTouch Transfer + power + factory-default. */
++static struct gpio_keys_button whitney_buttons_12bay[] = {
++	{
++		.code = KEY_COPY, .gpio = 5, .active_low = 1,
++		.desc = "onetouch", .type = EV_KEY, .debounce_interval = 50,
++	},
++	{
++		.code = KEY_POWER, .gpio = 6, .active_low = 1,
++		.desc = "power", .type = EV_KEY, .debounce_interval = 50,
++	},
++	{
++		.code = KEY_RESTART, .gpio = 34, .active_low = 1,
++		.desc = "factory-default", .type = EV_KEY,
++		.debounce_interval = 50,
++	},
++};
++
++/* 4-Bay: stock button.c drops the OneTouch button (no_of_buttons = 2). */
++static struct gpio_keys_button whitney_buttons_4bay[] = {
++	{
++		.code = KEY_POWER, .gpio = 6, .active_low = 1,
++		.desc = "power", .type = EV_KEY, .debounce_interval = 50,
++	},
++	{
++		.code = KEY_RESTART, .gpio = 34, .active_low = 1,
++		.desc = "factory-default", .type = EV_KEY,
++		.debounce_interval = 50,
++	},
++};
++
++/* Filled in at late_initcall time by whitney_runtime_init(). */
++static struct gpio_keys_platform_data whitney_gpio_keys_pdata = {
++	.name = "cns3xxx-buttons",
++};
++
++static struct platform_device whitney_gpio_keys_device = {
++	.name = "gpio-keys",
++	.id   = -1,
++	.dev  = { .platform_data = &whitney_gpio_keys_pdata },
++};
++
++#endif /* CONFIG_KEYBOARD_GPIO */
++
++/*
++ * Runtime board-model detection.
++ *
++ * cns3420_init() (.init_machine) runs too early to touch MTD: the SPI-NOR and
++ * its "SPI-UBootEnv" partition are only probed later, at device_initcall time.
++ * So the model is read here from a late_initcall, which is guaranteed to run
++ * after the SPI/MTD stack and after the leds-gpio / gpio-keys drivers. We read
++ * the u-boot environment directly (get_mtd_device_nm + mtd_read); fmg_get() in
++ * the eth driver is MAC-only and not exported, so it cannot be reused for a
++ * free-form value like model_name.
++ */
+ static const char *whitney_model_name(enum whitney_model m)
+ {
+ 	switch (m) {
+@@ -599,6 +729,45 @@
+ }
+ EXPORT_SYMBOL_GPL(whitney_detect_model);
+ 
++static int __init whitney_runtime_init(void)
++{
++	enum whitney_model model;
++
++	model = whitney_detect_model();
++
++#if defined(CONFIG_LEDS_GPIO)
++	switch (model) {
++	case WHITNEY_1BAY:
++		whitney_gpio_led_pdata.leds     = whitney_leds_1bay;
++		whitney_gpio_led_pdata.num_leds = ARRAY_SIZE(whitney_leds_1bay);
++		break;
++	case WHITNEY_4BAY:
++		whitney_gpio_led_pdata.leds     = whitney_leds_4bay;
++		whitney_gpio_led_pdata.num_leds = ARRAY_SIZE(whitney_leds_4bay);
++		break;
++	default:
++		whitney_gpio_led_pdata.leds     = whitney_leds_2bay;
++		whitney_gpio_led_pdata.num_leds = ARRAY_SIZE(whitney_leds_2bay);
++		break;
++	}
++	platform_device_register(&whitney_gpio_leds_device);
++#endif
++
++#if defined(CONFIG_KEYBOARD_GPIO)
++	if (model == WHITNEY_4BAY) {
++		whitney_gpio_keys_pdata.buttons  = whitney_buttons_4bay;
++		whitney_gpio_keys_pdata.nbuttons = ARRAY_SIZE(whitney_buttons_4bay);
++	} else {
++		whitney_gpio_keys_pdata.buttons  = whitney_buttons_12bay;
++		whitney_gpio_keys_pdata.nbuttons = ARRAY_SIZE(whitney_buttons_12bay);
++	}
++	platform_device_register(&whitney_gpio_keys_device);
++#endif
++
++	return 0;
++}
++late_initcall(whitney_runtime_init);
++
+ #ifdef CONFIG_DEBUG_FS
+ 
+ struct dentry *cns3xxx_debugfs_dir;
+@@ -881,7 +1050,14 @@
+ static struct platform_device *cns3420_pdevs[] __initdata = {
+         &cns3xxx_rtc_device,        
+         &cns3xxx_gpio_device,
++#ifndef CONFIG_LEDS_GPIO
+ 	&cns3xxx_leds_device,
++#endif
++	/*
++	 * whitney_gpio_leds_device / whitney_gpio_keys_device are registered
++	 * later from whitney_runtime_init() (late_initcall), once the model has
++	 * been read from the u-boot environment in SPI-UBootEnv.
++	 */
+         &cns3xxx_spi_controller_device,
+ //	&cns3420_nor_pdev,
+ 	&cns3xxx_usb_ehci_device,

@@ -1,0 +1,116 @@
+cns3xxx: doze - arm only RTC and GPIOA as wake sources, not the switch.
+
+Progress: with CONFIG_RTC_SYSTOHC off (build-kernel.sh) the cns3xxx-rtc wakeup
+source no longer sticks active, so pm_wakeup_pending() stops aborting suspend and
+the platform .enter (cns_pwr_doze) is finally reached. That exposed the next
+layer, exactly as predicted:
+
+  * suspend reaches "ata2.00: Entering standby power
+    mode" and then the console goes dead - the doze WFI was entered and never
+    returned (true sleep, but nothing woke it).
+  * other runs do "Disabling non-boot CPUs..." then
+    immediately "Enabling non-boot CPUs ..." - the WFI returns at once.
+
+The instant-return runs are caused by cns3xxx_gic_arm_wakeup() re-enabling the
+ethernet-switch status line (IRQ_CNS3XXX_SW_STATUS, GIC bank-1 bit 17) in the old
+0x00020809 mask. That line is chronically active (link/status churn, the log is
+full of "eth0: link up/down"), so as soon as the doze re-enables it the WFI has a
+pending interrupt and returns immediately. It was only in the mask for a future
+WoL, which is not implemented.
+
+Fix: arm only the lines we actually want -
+  CNS3XXX_DOZE_WAKE_MASK = (1<<3) | (1<<11)
+    bit 3  = IRQ_CNS3XXX_RTC   (rtcwake / RTC alarm)
+    bit 11 = IRQ_CNS3XXX_GPIOA (front-panel Power button, patch 0014)
+and drop PMU (bit 0) and SW_STATUS (bit 17) from both the PMU wake mask
+(cns3xxx_wakeup_set) and the GIC re-arm. The comment on cns_pwr_doze is updated:
+the Power button is now a real wake source (0014), and the switch line is
+explicitly left masked until WoL exists.
+
+This should stop the spurious instant-resume. It does NOT by itself explain the
+suspend-7 hang where the RTC alarm failed to wake the WFI; if, with only RTC+GPIOA
+armed, "rtcwake -m mem -s N" still fails to wake, the next suspect is the RTC
+alarm programming itself (cns3xxx_rtc_setalarm offset math / match-enable), to be
+investigated with the switch noise removed from the picture.
+
+Not yet verified on the board. Expected: no more instant resume; "rtcwake -m mem
+-s 30" sleeps and wakes at +30 s; a Power-button press wakes from the doze.
+
+--- a/arch/arm/mach-cns3xxx/pm.c
++++ b/arch/arm/mach-cns3xxx/pm.c
+@@ -283,14 +283,28 @@
+  * interface interrupt regardless of the CPSR I bit; the IRQ itself is taken
+  * later, after arch_suspend_enable_irqs() on resume.
+  */
++/* Wake lines we actually want to break the doze WFI, as GIC bank-1 bits
++ * (INTID 32..63, i.e. hwirq - IRQ_TC11MP_GIC_START):
++ *   bit 3  = IRQ_CNS3XXX_RTC   -> rtcwake / RTC alarm
++ *   bit 11 = IRQ_CNS3XXX_GPIOA -> front-panel Power button (gpio-keys, patch 0014)
++ * Deliberately NOT armed:
++ *   bit 0  (PMU) - not a usable wake event for us;
++ *   bit 17 (SW_STATUS, the ethernet switch) - this line is chronically active
++ *          (link/status churn), so arming it made the WFI return instantly on
++ *          the board. It is only needed for WoL,
++ *          which is not implemented; leave it masked until a real magic-packet
++ *          wake exists.
++ */
++#define CNS3XXX_DOZE_WAKE_MASK	((1u << 3) | (1u << 11))
++
+ static void cns3xxx_gic_arm_wakeup(void)
+ {
+ 	void __iomem *dist = (void __iomem *)CNS3XXX_TC11MP_GIC_DIST_BASE_VIRT;
+ 	void __iomem *cpu  = (void __iomem *)CNS3XXX_TC11MP_GIC_CPU_BASE_VIRT;
+ 
+-	/* enable-set (+0x100): 0x00020809 = hwirqs 0 (PMU), 3 (RTC), 11 (GPIOA),
+-	 * 17 (switch status) relative to IRQ_TC11MP_GIC_START (= GIC INTID 32..). */
+-	writel(0x00020809, dist + GIC_DIST_ENABLE_SET + 4); /* bank 1: INTID 32-63 */
++	/* enable-set bank 1 (+0x104): arm only RTC + GPIOA, mask the noisy
++	 * switch-status line that was waking the WFI immediately. */
++	writel(CNS3XXX_DOZE_WAKE_MASK, dist + GIC_DIST_ENABLE_SET + 4);
+ 
+ 	/* keep the distributor and the local CPU interface enabled, and open the
+ 	 * priority mask so the armed lines are not filtered out. */
+@@ -302,32 +316,29 @@
+ /*
+  * cns_pwr_doze - the actual suspend-to-RAM sequence.
+  *
+- * Put the CPU in DOZE mode, arm the PMU wake-up sources (PMU, switch status,
+- * RTC, GPIOA), re-assert those lines in the GIC (see cns3xxx_gic_arm_wakeup for
++ * Put the CPU in DOZE mode, arm the PMU wake-up sources (RTC + GPIOA),
++ * re-assert those lines in the GIC (see cns3xxx_gic_arm_wakeup for
+  * why this is needed in 6.1), drop the PCIe reference clocks, WFI, then restore
+  * clocks and return to DFS. This is the stock non-AMP path; the AMP data-plane
+  * handshake is intentionally omitted because this build is plain SMP and the PM
+  * core has already parked the secondary CPU by the time we get here.
+  *
+- * IMPORTANT - what actually wakes the board: of the armed lines, only the RTC
+- * alarm is a wake source that userspace can realistically make fire. The front-
+- * panel buttons are NOT registered as wake sources (and the mainline GIC/GPIO
+- * irqchips cannot arm them as such), exactly as in the stock firmware - whose
+- * user-facing sleep (stock/power/usr-sbin-power_down) always used
+- * "rtcwake -d /dev/rtc0 -m mem -s N", i.e. a TIMED sleep with an RTC alarm.
+- * Running a bare "systemctl suspend" with no alarm programmed therefore sleeps
+- * with nothing scheduled to wake it and looks hung - that is expected. Use
+- * "rtcwake -m mem -s N" (or set an RTC wakealarm, then suspend).
++ * What wakes the board: the RTC alarm ("rtcwake -m mem -s N" or a wakealarm,
++ * then suspend) and the front-panel Power button (gpio-keys with .wakeup, armed
++ * as a GPIOA wake source by patch 0014). A bare "systemctl suspend" with no RTC
++ * alarm and no button press has nothing scheduled to wake it - that is expected.
++ * The ethernet-switch line is not armed here (see CNS3XXX_DOZE_WAKE_MASK); WoL
++ * would need real magic-packet detection in the switch, which is not implemented.
+  */
+ static void cns_pwr_doze(void)
+ {
+ 	/* Set DOZE mode */
+ 	cns3xxx_pwr_mode(CNS3XXX_PWR_CPU_MODE_DOZE);
+ 
+-	/* set wake-up interrupt sources in the PMU */
++	/* set wake-up interrupt sources in the PMU: RTC (rtcwake) and GPIOA
++	 * (Power button). The switch-status and PMU lines are intentionally not
++	 * armed - the switch line is noisy and woke the WFI immediately. */
+ 	cns3xxx_wakeup_clean();
+-	cns3xxx_wakeup_set(IRQ_CNS3XXX_PMU);
+-	cns3xxx_wakeup_set(IRQ_CNS3XXX_SW_STATUS);
+ 	cns3xxx_wakeup_set(IRQ_CNS3XXX_RTC);
+ 	cns3xxx_wakeup_set(IRQ_CNS3XXX_GPIOA);
+ 

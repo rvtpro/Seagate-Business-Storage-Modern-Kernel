@@ -1,0 +1,236 @@
+cns3xxx: board-model definition and runtime detection (Whitney 1/2/4-Bay).
+
+One universal kernel image serves all three Business Storage chassis. Several
+things depend on the model - the front-panel LED and button maps, and the
+cns3xxx_eth port count - so the model is determined at runtime, in this order of
+priority:
+
+  1. the kernel command line: "whitney_model=1bay|2bay|4bay" (also accepts the
+     full "whitney_1bay" form) - lets a wrong or missing env be corrected at boot
+     without reflashing;
+  2. the u-boot environment variable "model_name" (whitney_1bay / whitney_2bay /
+     whitney_4bay), read from the SPI-UBootEnv MTD partition, exactly as the
+     stock 2.6.35 firmware did (drivers/gpio/button.c);
+  3. a hardcoded 2-Bay fallback when neither is available.
+
+There is no per-model Kconfig: the build is always universal. (The old
+CONFIG_CNS3XXX_MODEL_SRN0{1,2,4}D choice is gone.)
+
+This patch provides the platform half of that:
+  * a fixed WHITNEY_MODEL_FALLBACK (2-Bay);
+  * the whitney_model= command-line handler (__setup);
+  * whitney_probe_model() (the one-shot env/cmdline reader) and the cached,
+    exported accessor whitney_detect_model().
+
+enum whitney_model and the whitney_detect_model() prototype live in the shared
+header <linux/platform_data/cns3xxx.h> (shipped in new-files), and
+whitney_detect_model() is EXPORT_SYMBOL_GPL, so the cns3xxx_eth driver can call
+the same detection to pick its port count instead of re-parsing the env itself
+(see patch 0007).
+
+The front-panel LED/button maps and the late_initcall that calls
+whitney_detect_model() and registers the leds-gpio / gpio-keys devices live in
+the GPIO patch (0009), which applies after this one.
+
+whitney_detect_model() is called from two places - the eth driver probe
+(device_initcall) and this file's late_initcall - so the actual work is done
+once and cached: whitney_detect_model() wraps whitney_probe_model() and stores
+the first authoritative result in file-static variables, returning it on every
+later call without re-reading flash. The probe reads the environment directly
+(get_mtd_device_nm + mtd_read), mirroring init_mtd_env() in cns3xxx_eth.c -
+fmg_get() there is MAC-only, strips colons and demands exactly 12 hex chars and
+is not exported, so it cannot return a free-form value like "whitney_2bay".
+Neither function is __init (they run from device_initcall and late_initcall);
+both run while init memory still exists, so reading the __initdata command-line
+override is safe. The whitney_model= override is captured by __setup at parse
+time, so it is available regardless of MTD state. Only an authoritative probe
+(cmdline, or a successful env read) is cached; a fallback returned because MTD
+was not yet up is not cached, so a later call retries.
+
+diff -ur a/arch/arm/mach-cns3xxx/seagate.c b/arch/arm/mach-cns3xxx/seagate.c
+--- a/arch/arm/mach-cns3xxx/seagate.c
++++ b/arch/arm/mach-cns3xxx/seagate.c
+@@ -24,6 +24,8 @@
+ #include <linux/poll.h>
+ #include <linux/proc_fs.h>
+ #include <linux/memblock.h>
++#include <linux/slab.h>
++#include <linux/string.h>
+ #include <linux/mtd/mtd.h>
+ #include <linux/mtd/physmap.h>
+ #include <linux/mtd/partitions.h>
+@@ -429,6 +431,174 @@
+     },
+ };
+ 
++/*
++ * Board-model definition and runtime detection (Whitney family: 1/2/4-Bay).
++ *
++ * One universal kernel image serves all three chassis. The front-panel LED and
++ * button maps differ per model (see the leds-gpio / gpio-keys setup), and the
++ * cns3xxx_eth driver uses the model to choose its port count, so the model is
++ * determined at runtime: first from the kernel command line (whitney_model=),
++ * then from the u-boot environment variable "model_name" (whitney_1bay /
++ * whitney_2bay / whitney_4bay, exactly as the stock firmware read it), then a
++ * hardcoded 2-Bay fallback. There is no per-model Kconfig.
++ *
++ * enum whitney_model and the whitney_detect_model() prototype live in the
++ * shared header <linux/platform_data/cns3xxx.h> so the eth driver can call it.
++ */
++
++/*
++ * When the model cannot be determined at runtime - neither from the kernel
++ * command line nor from the u-boot environment - fall back to the 2-Bay, the
++ * model this project was developed and verified on.
++ */
++#define WHITNEY_MODEL_FALLBACK WHITNEY_2BAY
++
++/*
++ * Optional command-line override: "whitney_model=1bay|2bay|4bay" (also accepts
++ * the full "whitney_1bay" form). Takes priority over the u-boot environment, so
++ * a wrong or missing model_name can be corrected at boot without reflashing the
++ * env. -1 means "not given on the command line".
++ */
++static int whitney_model_cmdline __initdata = -1;
++
++static int __init whitney_model_setup(char *s)
++{
++	if (!s)
++		return 1;
++	if (!strcmp(s, "1bay") || !strcmp(s, "whitney_1bay"))
++		whitney_model_cmdline = WHITNEY_1BAY;
++	else if (!strcmp(s, "2bay") || !strcmp(s, "whitney_2bay"))
++		whitney_model_cmdline = WHITNEY_2BAY;
++	else if (!strcmp(s, "4bay") || !strcmp(s, "whitney_4bay"))
++		whitney_model_cmdline = WHITNEY_4BAY;
++	else
++		printk(KERN_WARNING
++		       "whitney: ignoring unknown whitney_model=\"%s\"\n", s);
++	return 1;
++}
++__setup("whitney_model=", whitney_model_setup);
++
++static const char *whitney_model_name(enum whitney_model m)
++{
++	switch (m) {
++	case WHITNEY_1BAY: return "1-Bay (SRN01D)";
++	case WHITNEY_4BAY: return "4-Bay (SRN04D)";
++	default:           return "2-Bay (SRN02D)";
++	}
++}
++
++/*
++ * One-shot probe: command line, else "model_name" from the SPI-UBootEnv MTD
++ * partition. Returns the model and sets *definitive when the source was
++ * authoritative (command line, or a successful env read) so the caller may
++ * cache it. *definitive stays false only when MTD is not up / the read failed,
++ * in which case the returned value is the fallback and a later call should retry.
++ *
++ * fmg_get() in the eth driver is MAC-only and not exported, so the env is read
++ * directly here, mirroring init_mtd_env() in cns3xxx_eth.c.
++ */
++static enum whitney_model whitney_probe_model(bool *definitive)
++{
++	struct mtd_info *mtd;
++	size_t retlen = 0;
++	char *buf;
++	enum whitney_model model = WHITNEY_MODEL_FALLBACK;
++	int ret, i;
++	const char key[] = "model_name=";
++	const int keylen = sizeof(key) - 1;
++
++	*definitive = false;
++
++	/* Command line wins over everything, including the u-boot env. */
++	if (whitney_model_cmdline != -1) {
++		model = whitney_model_cmdline;
++		printk(KERN_INFO "whitney: %s (from kernel command line)\n",
++		       whitney_model_name(model));
++		*definitive = true;
++		return model;
++	}
++
++	mtd = get_mtd_device_nm("SPI-UBootEnv");
++	if (IS_ERR(mtd)) {
++		printk(KERN_WARNING "whitney: no SPI-UBootEnv MTD, assuming %s\n",
++		       whitney_model_name(model));
++		return model;
++	}
++
++	buf = kzalloc(0x1000, GFP_KERNEL);
++	if (!buf) {
++		put_mtd_device(mtd);
++		return model;
++	}
++
++	ret = mtd_read(mtd, 0, 0x1000, &retlen, buf);
++	put_mtd_device(mtd);
++
++	if ((ret != 0 && ret != -EUCLEAN) || retlen != 0x1000) {
++		printk(KERN_WARNING
++		       "whitney: reading u-boot env failed (ret=%d), assuming %s\n",
++		       ret, whitney_model_name(model));
++		kfree(buf);
++		return model;
++	}
++
++	/* The env is NUL-separated "key=value" records. Find model_name=. */
++	for (i = 0; i <= 0x1000 - keylen; i++) {
++		if (memcmp(buf + i, key, keylen) != 0)
++			continue;
++		if (strncmp(buf + i + keylen, "whitney_1bay", 12) == 0)
++			model = WHITNEY_1BAY;
++		else if (strncmp(buf + i + keylen, "whitney_4bay", 12) == 0)
++			model = WHITNEY_4BAY;
++		else if (strncmp(buf + i + keylen, "whitney_2bay", 12) == 0)
++			model = WHITNEY_2BAY;
++		else
++			printk(KERN_WARNING
++			       "whitney: unrecognised model_name, assuming %s\n",
++			       whitney_model_name(model));
++		break;
++	}
++
++	kfree(buf);
++	printk(KERN_INFO "whitney: detected %s\n", whitney_model_name(model));
++	*definitive = true;
++	return model;
++}
++
++/*
++ * Cached board-model accessor, exported (via <linux/platform_data/cns3xxx.h>)
++ * so the cns3xxx_eth driver can reuse the same detection to pick its port count
++ * instead of re-parsing the env itself. Called from both the driver probe
++ * (device_initcall) and this file's late_initcall, so the underlying MTD read is
++ * done at most once: the first authoritative probe is cached and every later
++ * call returns the stored value. (If the very first call somehow ran before the
++ * MTD stack was up it would get the fallback without caching it, and the next
++ * call would retry - but in practice the first caller, the eth driver probe,
++ * already runs after SPI/MTD is up.)
++ *
++ * No locking: all callers run single-threaded during init (device_initcall /
++ * late_initcall), before SMP user work and before the init section is freed, so
++ * reading the __initdata command-line override is also safe.
++ */
++enum whitney_model whitney_detect_model(void)
++{
++	static enum whitney_model cached;
++	static bool have_cached;
++	bool definitive;
++	enum whitney_model model;
++
++	if (have_cached)
++		return cached;
++
++	model = whitney_probe_model(&definitive);
++	if (definitive) {
++		cached = model;
++		have_cached = true;
++	}
++	return model;
++}
++EXPORT_SYMBOL_GPL(whitney_detect_model);
++
+ #ifdef CONFIG_DEBUG_FS
+ 
+ struct dentry *cns3xxx_debugfs_dir;

@@ -1,0 +1,74 @@
+ARM: mm: clean the D-cache after syncing vmalloc PGD entries (ARMv6 SMP + VMAP_STACK)
+
+Random "Internal error: kernel stack overflow" crashes under load, always in
+check_and_switch_context <- __schedule <- schedule <- do_work_pending, with
+different processes (sed, grep, cut) and with both 8 KB and 16 KB stacks
+(logs: srn02d-debian-install-8.log and earlier ones listed in tech.md).
+
+The crash is not a real overflow:
+  - the backtrace only covers the top ~0x1a0 bytes of the 16 KB stack
+    (fp = c4a13ecc), yet sp = c4a10028 at the very bottom, and everything in
+    between is zero - nothing was ever written there;
+  - LR = check_and_switch_context+0x14c = the instruction right after
+    "bl cpu_v6_switch_mm" (sub sp, fp, #40; ldm sp, ...), i.e. the first
+    stack access after the TTBR switch;
+  - PC = __dabt_svc+0x14, the stmib that saves registers in svc_entry.
+
+So after switching to the next mm the current task's vmap'ed stack is not
+mapped. The data abort handler stores onto the same unmapped stack, aborts
+again, and every nesting lowers sp by the pt_regs size without writing
+anything, until sp leaves the stack and the VMAP_STACK check in svc_entry
+reports an overflow.
+
+The stack mapping should be there: check_and_switch_context() first calls
+check_vmalloc_seq(), and __check_vmalloc_seq() copies the vmalloc PGD entries
+of init_mm into the next mm with memcpy(). But it does not write them back
+from the D-cache. ARMv6 does not walk the page tables through the L1 D-cache
+(proc-v6.S: TTB_FLAGS_SMP = TTB_RGN_WBWA|TTB_S, no IRGN; tlbflush.h:
+v6wbi_tlb_flags has TLB_DCLEAN), so every other page table writer cleans the
+lines: pgd_alloc() calls clean_dcache_area(), copy_pmd() calls
+flush_pmd_entry(). __check_vmalloc_seq() is the only one that does not, so
+the walker can read a stale entry from memory. ARMv7 SMP walks coherently,
+which is why this is not seen there; ARMv6 SMP with VMAP_STACK (ARM11 MPCore)
+is a rare combination.
+
+Fix: clean the copied range and order it (dsb ishst) before the release
+store of the sequence number. The range is VMALLOC_START..VMALLOC_END, about
+4 KB of PGD entries, and the copy only runs when init_mm's vmalloc_seq has
+changed, i.e. when the vmalloc area got a new 2 MB page table - not on every
+context switch. On CPUs with coherent walks clean_dcache_area() is a no-op.
+--- a/arch/arm/mm/ioremap.c
++++ b/arch/arm/mm/ioremap.c
+@@ -117,14 +117,29 @@
+ 
+ void __check_vmalloc_seq(struct mm_struct *mm)
+ {
++	const size_t size = sizeof(pgd_t) * (pgd_index(VMALLOC_END) -
++					     pgd_index(VMALLOC_START));
+ 	int seq;
+ 
+ 	do {
+ 		seq = atomic_read(&init_mm.context.vmalloc_seq);
+ 		memcpy(pgd_offset(mm, VMALLOC_START),
+-		       pgd_offset_k(VMALLOC_START),
+-		       sizeof(pgd_t) * (pgd_index(VMALLOC_END) -
+-					pgd_index(VMALLOC_START)));
++		       pgd_offset_k(VMALLOC_START), size);
++		/*
++		 * The hardware table walker of CPUs that do not walk the page
++		 * tables through the L1 D-cache (ARMv6, including ARM11 MPCore
++		 * SMP: TTB_FLAGS_SMP has no IRGN bits) reads the tables from
++		 * memory. Write the copied entries back before they can be
++		 * used, exactly as pgd_alloc() and copy_pmd() do. Otherwise
++		 * the first stack access after cpu_switch_mm() may see a stale
++		 * entry for a vmap'ed task stack and fault, and the abort
++		 * handler faults again on the same unmapped stack until the
++		 * VMAP_STACK overflow check fires ("kernel stack overflow"
++		 * from check_and_switch_context with an untouched stack).
++		 * cpu_dcache_clean_area() is a no-op where walks are coherent.
++		 */
++		clean_dcache_area(pgd_offset(mm, VMALLOC_START), size);
++		dsb(ishst);
+ 		/*
+ 		 * Use a store-release so that other CPUs that observe the
+ 		 * counter's new value are guaranteed to see the results of the

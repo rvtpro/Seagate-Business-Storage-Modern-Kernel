@@ -1271,6 +1271,23 @@ struct cns3xxx_plat_info {
     u32 phy[3];
 };
 
+/*
+ * Seagate Business Storage chassis model (Whitney family). One universal kernel
+ * image serves all three; the model is detected at runtime by
+ * whitney_detect_model() in the board file (arch/arm/mach-cns3xxx/seagate.c),
+ * which other code - e.g. the cns3xxx_eth driver deciding the port count - can
+ * call. Order of precedence inside whitney_detect_model(): kernel command line
+ * "whitney_model=1bay|2bay|4bay", then the u-boot "model_name" env, then a
+ * hardcoded 2-Bay fallback.
+ */
+enum whitney_model {
+	WHITNEY_1BAY,
+	WHITNEY_2BAY,
+	WHITNEY_4BAY,
+};
+
+enum whitney_model whitney_detect_model(void);
+
 #endif /* __ASM_ARCH_PLATFORM_H */
 
 

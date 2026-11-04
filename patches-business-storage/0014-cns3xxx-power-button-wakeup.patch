@@ -1,0 +1,82 @@
+cns3xxx: make the front-panel Power button a system wakeup source.
+
+The user wants to resume from suspend-to-RAM with the Power button (as the stock
+firmware did). Today the button cannot wake the system: two pieces are missing.
+
+1. gpio-keys registers the Power button (GPIOA6, KEY_POWER) without .wakeup, so
+   gpio_keys_probe() never makes its input device wakeup-capable and
+   gpio_keys_enable_wakeup() never calls enable_irq_wake() on the button IRQ at
+   suspend (drivers/input/keyboard/gpio_keys.c). Fix: set .wakeup = 1 on the
+   KEY_POWER entry in both whitney_buttons_12bay and whitney_buttons_4bay
+   (seagate.c, added by patch 0009).
+
+2. Even with .wakeup set, enable_irq_wake() on the button IRQ returned -ENXIO
+   because the cns3xxx GPIO irqchip (drivers/gpio/gpio-cns3xxx.c) provides no
+   .irq_set_wake and does not carry IRQCHIP_SKIP_SET_WAKE. Fix: wire the generic
+   irqchip's irq_gc_set_wake() and mark every pin wake-capable
+   (gc->wake_enabled = IRQ_MSK(ngpio)). irq_gc_set_wake() just records the armed
+   pins in gc->wake_active (the block has no dedicated wake register), which is
+   enough for the genirq core to keep the line unmasked across suspend.
+
+The platform/PMU/GIC side is already in place: cns_pwr_doze()
+(arch/arm/mach-cns3xxx/pm.c) arms the parent GIC line IRQ_CNS3XXX_GPIOA (hwirq
+11) in the PMU wake mask (cns3xxx_wakeup_set) and re-enables it in the GIC
+distributor (cns3xxx_gic_arm_wakeup, 0x00020809 includes bit 11). The GPIO block
+is not powered down during the light-WFI doze, so a Power-button press asserts
+GPIOA, which raises the GIC line and breaks the WFI.
+
+Scope: this only adds wakeup capability; nothing changes for a build without
+CONFIG_KEYBOARD_GPIO / CONFIG_SUSPEND. Reset/OneTouch deliberately stay
+non-wakeup (match stock: only Power wakes). Note gpio-keys uses the button IRQ as
+an EDGE_FALLING line; the irqchip keeps per-pin enable in GPIO_INTERRUPT_ENABLE
+across the doze, so arming is sufficient.
+
+Not yet verified on the board. Expected: with the box in doze (rtcwake / future
+systemctl suspend once the RTC wakeup-source leak is fixed), pressing Power wakes
+it. "cat /sys/power/pm_wakeup_irq" after resume should report the GPIOA IRQ.
+
+--- a/arch/arm/mach-cns3xxx/seagate.c
++++ b/arch/arm/mach-cns3xxx/seagate.c
+@@ -585,6 +585,7 @@
+ 	{
+ 		.code = KEY_POWER, .gpio = 6, .active_low = 1,
+ 		.desc = "power", .type = EV_KEY, .debounce_interval = 50,
++		.wakeup = 1,
+ 	},
+ 	{
+ 		.code = KEY_RESTART, .gpio = 34, .active_low = 1,
+@@ -598,6 +599,7 @@
+ 	{
+ 		.code = KEY_POWER, .gpio = 6, .active_low = 1,
+ 		.desc = "power", .type = EV_KEY, .debounce_interval = 50,
++		.wakeup = 1,
+ 	},
+ 	{
+ 		.code = KEY_RESTART, .gpio = 34, .active_low = 1,
+--- a/drivers/gpio/gpio-cns3xxx.c
++++ b/drivers/gpio/gpio-cns3xxx.c
+@@ -631,6 +631,16 @@
+ 					 irq_base,
+ 					 cchip->base, handle_edge_irq); 
+ 	gc->private = cchip;
++	/*
++	 * Allow every pin on this bank to be armed as a system wakeup source.
++	 * irq_gc_set_wake() only accepts a pin whose mask is in gc->wake_enabled;
++	 * it records the request in gc->wake_active (no separate HW wake register
++	 * on this block). This is what lets enable_irq_wake() succeed for the
++	 * front-panel Power button (GPIOA6) so gpio-keys keeps its IRQ enabled
++	 * across suspend; the parent GIC line IRQ_CNS3XXX_GPIOA is armed in the
++	 * PMU/GIC by cns_pwr_doze() (arch/arm/mach-cns3xxx/pm.c).
++	 */
++	gc->wake_enabled = IRQ_MSK(ngpio);
+ 
+ 	ct = gc->chip_types;
+ 	ct->type = IRQ_TYPE_EDGE_FALLING; 
+@@ -640,6 +650,7 @@
+ 	ct->chip.irq_enable = irq_gc_mask_set_bit;
+ 	ct->chip.irq_disable = irq_gc_mask_clr_bit;
+ 	ct->chip.irq_set_type = cns3xxx_gpio_irq_set_type;
++	ct->chip.irq_set_wake = irq_gc_set_wake;
+ 	ct->handler = handle_edge_irq;
+ 
+ 	ret = devm_irq_setup_generic_chip(cchip->dev, gc,

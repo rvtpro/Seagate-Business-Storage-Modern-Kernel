@@ -1,0 +1,30 @@
+Fix the build with a single u-boot environment block (CIRRUS_DUAL_MTD_ENV=n).
+
+The Seagate Central has two 32 KB u-boot environment blocks; the Business Storage
+2-Bay has one 64 KB block, so this board needs CONFIG_CIRRUS_DUAL_MTD_ENV=n.
+That code path never compiled: rtcnvet_init() refers to UBOOTENV_MTD_NAME, while
+rtc-cns3xxx-nvedit.h only ever defines UBOOTENV_MTD_NAME1 (set to "SPI-UBootEnv"
+when dual environment support is switched off).
+
+Without this fix the kernel cannot read ethaddr0/ethaddr1 out of flash and eth0
+comes up with a random MAC address.
+
+Applies to bertofurth/Seagate-Central-Modern-Slot-In-Kernel new-files, after
+0001-SC-linux-6.1.28.patch has been applied and new-files copied in.
+
+--- a/drivers/rtc/rtc-cns3xxx-nvedit.c
++++ b/drivers/rtc/rtc-cns3xxx-nvedit.c
+@@ -996,11 +996,11 @@
+     size_t retlen = 0;
+     int _crc32;
+ 
+-    rtcnved_mtd = get_mtd_device_nm(UBOOTENV_MTD_NAME);
++    rtcnved_mtd = get_mtd_device_nm(UBOOTENV_MTD_NAME1);
+ 
+     if (IS_ERR(rtcnved_mtd)) {
+         printk(KERN_ERR \
+-        "Not found this MTD(%s)\r\n", UBOOTENV_MTD_NAME);
++        "Not found this MTD(%s)\r\n", UBOOTENV_MTD_NAME1);
+         return;
+     }
+ 

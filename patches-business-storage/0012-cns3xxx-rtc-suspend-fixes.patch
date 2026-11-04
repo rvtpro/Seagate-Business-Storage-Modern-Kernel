@@ -1,0 +1,287 @@
+cns3xxx: rtc: fixes needed for suspend-to-RAM (wakealarm, wakeup leak, alarm match).
+
+This consolidates the three RTC driver fixes that were developed and verified
+incrementally; all touch
+drivers/rtc/rtc-cns3xxx.c and together make "rtcwake -m mem -s N" actually
+suspend and wake the board (verified on the board).
+The driver comes from bertofurth's sc/new-files.
+
+1. Enable wakeup BEFORE registering.
+   The RTC core decides whether to expose /sys/class/rtc/rtc0/wakealarm when the
+   device is added (cdev_device_add -> rtc_attr_is_visible -> rtc_does_wakealarm),
+   and that check needs device_can_wakeup(parent) to already be true. The probe
+   called device_init_wakeup() AFTER devm_rtc_register_device(), so wakealarm was
+   never created and rtcwake had no alarm to program. Move device_init_wakeup(&
+   dev->dev, 1) before registration; drop the late call.
+
+2. Do not leave a stuck wakeup source / spurious boot alarm.
+   The alarm IRQ is requested in probe; a stale alarm-status bit could fire the
+   handler at boot, and rtc_update_irq()'s pm_stay_awake() then had no matching
+   relax (this driver programs alarms by writing registers directly, it never
+   enqueues an rtc_timer, so rtc_timer_do_work finds an empty queue). That left
+   cns3xxx-rtc permanently active and pm_wakeup_pending() aborted every suspend.
+   Fix: clear RTC_INTR_STS and disable the match before request_irq in probe (and
+   again after the alarm-register init), and make the IRQ handler return IRQ_NONE
+   unless RTC_INTR_STATUS_ALARM is actually set (acking any stray tick status so a
+   level cannot hold the shared edge line). NOTE: the dominant stuck-wakeup
+   trigger turned out to be the kernel's background rtc_set_time from
+   CONFIG_RTC_SYSTOHC; that is handled in build-kernel.sh (RTC_SYSTOHC=n), not
+   here.
+
+3. Program the hardware alarm so it actually fires once.
+   The hardware alarm compares its SEC/MIN/HOUR registers against the free-running
+   counter's SEC/MIN/HOUR registers (time-of-day match; there is no day-alarm
+   register). The old code wrote rtc_time64_to_tm(alarm_walltime - REC_OFFSET),
+   whose time-of-day does not correspond to the counter: cns3xxx_rtc_gettime()
+   sums day*86400 + hour*3600 + ... + REC_OFFSET into a 32-bit unsigned long that
+   intentionally WRAPS (day ~65425 -> day*86400 ~5.6e9 > 2^32), so wall<->counter
+   is not invertible by subtraction and the match never fired (board: counter
+   20:01 but regs held 13:33, /proc/interrupts stayed 0). Fix: compute the alarm
+   time-of-day directly from the current
+   counter registers plus the delta to the alarm:
+     delta = alarm_walltime - now_walltime  (now_walltime via the same 32-bit wrap
+                                             as gettime, so delta is consistent)
+     tod   = (hour_reg*3600 + min_reg*60 + sec_reg + delta) % 86400
+   and split tod into hour/min/sec. All 32-bit (no __aeabi_uldivmod). getalarm()
+   returns the stored wall-clock set_alarm_tm (the registers hold only a
+   time-of-day and cannot be turned back into an absolute time).
+
+   Arming uses RTC_MATCH_ALARM_INTC_EN only. The alarm handler is one-shot: it
+   clears RTC_MATCH_ALARM_INTC_EN and acks the status before rtc_update_irq, so
+   the level match fires once and a new rtcwake re-arms it.
+
+   IMPORTANT - do NOT set RTC_AUTO_ALARM_{SEC,MIN,HOUR}_EN (CTRL bits 1..3). They
+   are not match-field selectors; they enable PERIODIC per-second/minute/hour
+   auto-alarm interrupts and caused a continuous interrupt storm the instant the
+   alarm was armed ("irq 35: nobody cared", kernel disabled the IRQ).
+
+Verified on the board: wakealarm appears, the RTC alarm fires exactly once per
+arm (/proc/interrupts 35 increments by 1), and rtcwake -m mem -s N suspends and
+auto-wakes. Depends on the platform doze (patch "doze arm only rtc and gpioa")
+and the CONFIG_SUSPEND / RTC_SYSTOHC=n config set in build-kernel.sh.
+
+--- a/drivers/rtc/rtc-cns3xxx.c
++++ b/drivers/rtc/rtc-cns3xxx.c
+@@ -240,18 +240,50 @@
+ {
+ 	struct rtc_device *dev = id;
+ 	struct rtc_time current_rtc_time;
++	unsigned char status;
++
++	/*
++	 * Only treat this as a real alarm if the hardware alarm-status bit is
++	 * actually set. Without this guard a stale/level-triggered assertion of
++	 * the shared RTC line (seen at boot, before any alarm is programmed)
++	 * reaches the handler and still calls rtc_update_irq(), whose
++	 * pm_stay_awake(parent) then has no matching relax (this legacy driver
++	 * programs alarms by writing registers directly and never enqueues an
++	 * rtc_timer, so rtc->irqwork finds an empty timerqueue and never relaxes).
++	 * The result is a cns3xxx-rtc wakeup source stuck permanently active,
++	 * which makes pm_wakeup_pending() abort every suspend
++	 * (wakeup_sources shows cns3xxx-rtc active=1).
++	 */
++	unsigned long ctrl;
++
++	status = readb(cns3xxx_rtc_base + RTC_INTR_STS_OFFSET);
++	if (!(status & RTC_INTR_STATUS_ALARM)) {
++		/*
++		 * Not an alarm. Ack whatever tick status is pending (SEC/MIN/...)
++		 * so a stray level does not keep the shared edge line asserted,
++		 * then report "not handled" for the alarm.
++		 */
++		if (status)
++			writeb(status, cns3xxx_rtc_base + RTC_INTR_STS_OFFSET);
++		return IRQ_NONE;
++	}
+ 
+ 	__pr_debug("alarm interrupt !\n");
+ 	cns3xxx_rtc_gettime( device, &current_rtc_time );
+ 
+ 	__pr_debug("pm_state=%d\n", pm_state);
++
++	/*
++	 * One-shot: disable the alarm-match interrupt and ack the status so the
++	 * level-asserted match cannot immediately re-fire. The Linux RTC alarm is
++	 * one-shot; the next rtcwake re-arms it in cns3xxx_rtc_setalarm().
++	 */
++	ctrl = readl(cns3xxx_rtc_base + RTC_CTRL_OFFSET);
++	ctrl &= ~RTC_MATCH_ALARM_INTC_EN;
++	writel(ctrl, cns3xxx_rtc_base + RTC_CTRL_OFFSET);
+ 	writeb(RTC_INTR_STATUS_ALARM, cns3xxx_rtc_base + RTC_INTR_STS_OFFSET);
+-	
+-	if( current_rtc_time.tm_mday == set_alarm_tm.tm_mday)
+-	{
+-		__pr_debug("tmday == alamday\n");
+-		rtc_update_irq(dev, 1, RTC_AF | RTC_IRQF);
+-	}
++
++	rtc_update_irq(dev, 1, RTC_AF | RTC_IRQF);
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -408,22 +440,15 @@
+ 	unsigned long ctrl;
+ 
+ 	spin_lock(&rtc_lock);
+-	
+-	alm_tm->tm_sec = readw(cns3xxx_rtc_base + RTC_SEC_ALM_OFFSET);
+-	alm_tm->tm_min = readw(cns3xxx_rtc_base + RTC_MIN_ALM_OFFSET);
+-	alm_tm->tm_hour = readw(cns3xxx_rtc_base + RTC_HOUR_ALM_OFFSET);
+-/*
+-	__pr_debug("%s,%x,mday:%x, hour:%x,minute:%x, sec:%x\n", __FUNCTION__, __LINE__,	\
+-		 alm_tm->tm_mday, alm_tm->tm_hour, alm_tm->tm_min,  alm_tm->tm_sec);	
+-*/
+-	
+-	if( alm_tm->tm_sec != 0 || alm_tm->tm_min != 0 || alm_tm->tm_hour != 0 )
+-	{
+-	        total_alarm_second = rtc_tm_to_time64(&set_alarm_tm_offset);
+-		total_alarm_second += readl(cns3xxx_rtc_base + RTC_REC_OFFSET);
+-		__pr_debug("get alarm total sec:%llux\n", total_alarm_second);
+-		rtc_time64_to_tm(total_alarm_second, alm_tm);
+-	}
++
++	/*
++	 * Return the wall-clock alarm as requested in set_alarm. The hardware
++	 * alarm registers only hold a time-of-day (sec/min/hour, no day), so they
++	 * cannot be turned back into an absolute time on their own; set_alarm_tm
++	 * is the authoritative copy.
++	 */
++	*alm_tm = set_alarm_tm;
++	(void)total_alarm_second;
+ 
+ 	status = readb(cns3xxx_rtc_base + RTC_INTR_STS_OFFSET);
+ 	alarm->pending = (status & RTC_INTR_STATUS_ALARM) ? 1 : 0;
+@@ -445,7 +470,6 @@
+ {
+ 	struct rtc_time *alm_tm = &alarm->time;
+ 	unsigned long ctrl;
+-	unsigned long long total_alarm_second;
+ 
+ 	__pr_debug("cns3xxx_rtc_setalarm: (%d), %02x/%02x/%02x %02x.%02x.%02x\n",
+ 		 alarm->enabled,
+@@ -455,17 +479,57 @@
+ 	
+ 	spin_lock(&rtc_lock);
+ 	memcpy( &set_alarm_tm, alm_tm, sizeof(struct rtc_time) );
+-	total_alarm_second = rtc_tm_to_time64(alm_tm);
+ 
+-	total_alarm_second -= readl(cns3xxx_rtc_base + RTC_REC_OFFSET);
+-#ifdef CONFIG_RTC_DEBUG
+-	__pr_debug("alarm time (second): %lux\n", total_alarm_second);
+-#endif
+-	rtc_time64_to_tm(total_alarm_second, &set_alarm_tm_offset);
+-#ifdef CONFIG_RTC_DEBUG
+-	__pr_debug("alarm time ():%02x,%02x/%02x/%02x\n", set_alarm_tm_offset.tm_mday, set_alarm_tm_offset.tm_hour,
+-		 set_alarm_tm_offset.tm_min, set_alarm_tm_offset.tm_sec);
+-#endif
++	/*
++	 * The hardware alarm compares its SEC/MIN/HOUR registers against the
++	 * free-running counter's SEC/MIN/HOUR registers (time-of-day match; there
++	 * is no day-alarm register). So the alarm regs must hold the COUNTER's
++	 * time-of-day at the alarm instant, i.e. the current register time-of-day
++	 * plus the number of seconds until the alarm.
++	 *
++	 * We must NOT derive this from (alarm_walltime - REC_OFFSET): cns3xxx_rtc_
++	 * gettime() sums day*86400 + hour*3600 + ... + REC_OFFSET into a 32-bit
++	 * unsigned long that intentionally WRAPS (day is ~65425, so day*86400 alone
++	 * is ~5.6e9 > 2^32), and only the wrapped value maps to wall-clock. That
++	 * makes wall<->counter non-invertible by plain subtraction - an earlier
++	 * attempt wrote an unrelated time-of-day (counter 20:01 but regs 13:33) and
++	 * the match never fired.
++	 *
++	 * Instead: delta = alarm_walltime - now_walltime (small, well defined), and
++	 * add it to the current register time-of-day modulo one day. Robust to the
++	 * REC_OFFSET / 32-bit-wrap representation.
++	 */
++	{
++		struct rtc_time t;
++		u64 now_wall, alarm_wall;
++		unsigned long rec, now_total;
++		u32 reg_sec, reg_min, reg_hour, reg_day, tod, delta;
++
++		reg_sec  = readw(cns3xxx_rtc_base + RTC_SEC_OFFSET);
++		reg_min  = readw(cns3xxx_rtc_base + RTC_MIN_OFFSET);
++		reg_hour = readw(cns3xxx_rtc_base + RTC_HOUR_OFFSET);
++		reg_day  = readw(cns3xxx_rtc_base + RTC_DAY_OFFSET);
++		rec      = readl(cns3xxx_rtc_base + RTC_REC_OFFSET);
++
++		/*
++		 * Current wall time, computed exactly as gettime does - including the
++		 * deliberate 32-bit (unsigned long) wrap - so the delta below is
++		 * consistent with how the hardware/driver represent time.
++		 */
++		now_total = reg_day * 86400UL + reg_hour * 3600UL +
++			    reg_min * 60UL + reg_sec + rec;
++		rtc_time64_to_tm((u64)now_total, &t);
++		now_wall  = rtc_tm_to_time64(&t);
++		alarm_wall = rtc_tm_to_time64(alm_tm);
++
++		delta = (alarm_wall > now_wall) ? (u32)(alarm_wall - now_wall) : 1;
++
++		tod = (reg_hour * 3600 + reg_min * 60 + reg_sec + delta) % 86400;
++		set_alarm_tm_offset.tm_hour = tod / 3600;
++		set_alarm_tm_offset.tm_min  = (tod / 60) % 60;
++		set_alarm_tm_offset.tm_sec  = tod % 60;
++	}
++
+ 	writeb(set_alarm_tm_offset.tm_sec, cns3xxx_rtc_base + RTC_SEC_ALM_OFFSET);
+ 	writeb(set_alarm_tm_offset.tm_min, cns3xxx_rtc_base + RTC_MIN_ALM_OFFSET);
+ 	writeb(set_alarm_tm_offset.tm_hour, cns3xxx_rtc_base + RTC_HOUR_ALM_OFFSET);
+@@ -589,6 +653,21 @@
+ 		goto err_free;
+ 	}
+ 
++	/*
++	 * Quiesce the alarm BEFORE requesting the IRQ in cns3xxx_rtc_open():
++	 * disable the alarm match and clear any stale alarm-status bit (which can
++	 * survive a warm reset). Otherwise the shared RTC line is asserted at
++	 * probe, the handler fires immediately and leaks an unbalanced
++	 * pm_stay_awake() through rtc_update_irq() - this legacy driver programs
++	 * alarms by writing registers directly and never enqueues an rtc_timer, so
++	 * rtc->irqwork finds an empty timerqueue and never relaxes. The net effect
++	 * is a cns3xxx-rtc wakeup source stuck permanently active, which makes
++	 * pm_wakeup_pending() abort every suspend (wakeup_sources shows
++	 * cns3xxx-rtc active=1 since boot, and the box suspends then
++	 * instantly resumes without ever reaching the platform .enter).
++	 */
++	writel(0, cns3xxx_rtc_base + RTC_CTRL_OFFSET);
++	writeb(RTC_INTR_STATUS_ALARM, cns3xxx_rtc_base + RTC_INTR_STS_OFFSET);
+ 
+ 	cns3xxx_rtc_open(&dev->dev);
+ 
+@@ -598,6 +677,8 @@
+ 	writel(0, cns3xxx_rtc_base + RTC_SEC_ALM_OFFSET);
+ 	writel(0, cns3xxx_rtc_base + RTC_MIN_ALM_OFFSET);
+ 	writel(0, cns3xxx_rtc_base + RTC_HOUR_ALM_OFFSET);
++	/* clear a stale alarm status once more, now that the IRQ is hooked */
++	writeb(RTC_INTR_STATUS_ALARM, cns3xxx_rtc_base + RTC_INTR_STS_OFFSET);
+ 	/* enable RTC */
+ 	ctrl = readl(cns3xxx_rtc_base + RTC_CTRL_OFFSET);
+ #ifdef RTC_TEST			/* select system clock as the RTC reference clock */
+@@ -615,6 +696,18 @@
+ 	}
+ 	rtc->ops = &cns3xxx_rtcops;
+ 
++	/*
++	 * Mark the device wakeup-capable BEFORE registering it. The RTC core
++	 * decides whether to expose /sys/class/rtc/rtc0/wakealarm when the device
++	 * is added (rtc_attr_is_visible -> rtc_does_wakealarm), and that check
++	 * requires device_can_wakeup() to already be true. If device_init_wakeup()
++	 * runs after devm_rtc_register_device(), the attribute group has already
++	 * been attached with wakealarm hidden, so "rtcwake -m mem" has no alarm to
++	 * program and the system suspends with no wake source (it hangs). Enabling
++	 * wakeup here, before registration, makes wakealarm appear so rtcwake works.
++	 */
++	device_init_wakeup(&dev->dev, 1);
++
+ 	ret = devm_rtc_register_device(rtc);
+ 	if (ret) {
+ 		dev_err(&dev->dev, "cannot create dev");
+@@ -638,7 +731,6 @@
+ 	}
+ #endif
+ 	cns3xxx_rtc_proc_init();
+-	device_init_wakeup(&dev->dev, 1);
+ 	platform_set_drvdata(dev, rtc);
+ 
+ 	return 0;

@@ -1,0 +1,388 @@
+cns3xxx: optional second Ethernet port (off by default).
+
+The Business Storage 2-Bay has two identical RTL8211E PHYs, one per external
+jack, but the stock bertofurth 6.1 build brings up only eth0. Bringing the
+second port fully up (link, carrier, and bidirectional traffic) needs five
+independent fixes; each was found by driving the symptom down one layer at a
+time on the board (logs/srn02d-2eth-*.log). All are gated by
+CONFIG_CNS3XXX_SECOND_ETH, so the single-port default build is unchanged.
+
+--------------------------------------------------------------------------
+Fix 1 - the MAC1 datapath clock (why eth1 registered but moved no frames)
+--------------------------------------------------------------------------
+
+eth_init_one() ends with a hardcoded "magic configuration" block copied from
+Seagate u-boot whose last step enables the per-MAC datapath clock in the
+switch's phy_auto_addr register - but only for MAC0:
+
+    temp = __raw_readl(&mdio_regs->phy_auto_addr);
+    temp |= MAC0_CLOCK_ENABLE;              /* bit 7 only */
+
+The stock 2.6.35 driver enables this clock per port in
+cns3xxx_enable_mac_clock() (drivers/net/cns3xxx_pse_init/cns3xxx_phy.c): MAC0 is
+bit 7, MAC1 is bit 15, MAC2 is bit 23 of the same register. With MAC1's clock
+(1<<15) never set, the MAC1 datapath has no clock, so eth1 registers but cannot
+move a frame. This patch enables the clock for every instantiated port.
+
+--------------------------------------------------------------------------
+Fix 2 - the MDIO PHY addresses (why eth1 had no link and up/down killed eth0)
+--------------------------------------------------------------------------
+
+Even with the MAC1 clock on, the board showed:
+  - eth1 "link up, 1000 Mb/s" from the MAC status IRQ, but ethtool eth1 reports
+    "Link detected: no" (phylib polls the PHY over MDIO and sees nothing real);
+  - eth1 passes no traffic;
+  - bringing eth1 up then down takes eth0 down with it (LEDs off, no traffic),
+    and bringing eth1 back up restores eth0.
+
+Root cause is the MDIO PHY addressing. The RTL8211E treats MDIO address 0 as a
+BROADCAST address: any read/write to address 0 is answered by every PHY on the
+bus. MontaVista hit exactly this on the stock kernel and documented it in stock
+patch 1654 ("Fixup MAC2 Phy address"):
+
+    Changed the phy address for MAC 2 from 0 to 5 because the RealTek RTL8211E
+    uses 0 as a broadcast address so all attempts to communicate with this
+    non-existing phy are picked up by the other phys.
+
+bertofurth's board file uses .phy = {0, 1, 2}, so eth0 sits on PHY address 0.
+With a single PHY that works by luck - the one chip answers the broadcast. With
+the second chip present, address-0 traffic is answered by both PHYs, and eth1's
+address (1) does not match the hardware either: the stock driver wires MAC0 to
+PHY address 1 and MAC1 to address 2 (rtl8211_X2.h: probe_phy(0,1),
+probe_phy(1,2); confirmed by the stock power-off path rtl8211e_setup_wrap(0,0x1)
+/ (1,0x2), and by general_init_phy() only having RTL8211E LED/skew handling for
+phy_addr 1 and 2, never 0). So on this hardware the two chips are at MDIO
+addresses 1 and 2, not 0 and 1.
+
+The collision explains every symptom: eth0 on the broadcast address 0 contends
+with both chips, eth1 on address 1 talks to no real chip, and MDIO/power-down
+operations from one interface cross-talk to the other.
+
+The fix assigns each MAC its real, distinct PHY address when the second port is
+enabled: MAC0 = 1, MAC1 = 2, and the unused MAC2 moved off 0 to 5, exactly as
+stock patch 1654 does. The single-port default keeps .phy = {0, 1, 2}: eth0 on
+address 0 is proven to work when it is the only PHY on the bus, so the default
+build is left unchanged.
+
+--------------------------------------------------------------------------
+Fix 3 - switch PHY auto-polling (why the second port up stayed NO-CARRIER)
+--------------------------------------------------------------------------
+
+With the clock and the addresses right, the board showed per-port LEDs tracking
+each interface correctly, but still no eth1 traffic, and a telling pattern
+: whichever port is brought up FIRST gets carrier and
+the second one stays NO-CARRIER (ethtool "Link detected: no", "Speed Unknown"),
+regardless of which is eth0 or eth1.
+
+The cns3xxx switch does not get link state from phylib polling the PHY. phylib's
+state is overwritten in eth_stat_irq from the switch's own per-MAC status bits
+(mac_cfg[].bit0 = link). The switch learns those by hardware-polling each MAC's
+PHY over MDIO - but only for MACs whose auto-poll address and enable bit are
+programmed in phy_auto_addr. The bertofurth driver never programs them: it only
+ORs in the frame-length and the clock bits, preserving whatever u-boot left.
+u-boot brings up a single port, so it configured auto-polling for MAC0 only.
+MAC1 is therefore never polled, its link bit never updates, and eth1 stays
+NO-CARRIER. The "first up wins" effect is just open() calling netif_carrier_on()
+unconditionally: the first port's forced carrier sticks, and the next status IRQ
+corrects the second (un-polled) MAC back down.
+
+The fix programs the switch auto-poll address and enable bit for every
+instantiated MAC from plat->phy[], the same thing stock does in
+cns3xxx_phy_auto_polling_conf_ex(). The three MACs have independent address
+fields and enable bits in phy_auto_addr, so both ports are polled at once:
+  MAC0 poll-addr bits 4:0,  enable bit 5;  MAC1 poll-addr bits 12:8, enable 13.
+MAC2 (CPU port, no external PHY) is left disabled, its address field only moved
+off the broadcast 0.
+
+--------------------------------------------------------------------------
+Fix 4 - netdev carrier tracking (why the second port up stayed NO-CARRIER)
+--------------------------------------------------------------------------
+
+With clock, address and auto-poll all correct and verified in the live switch
+register dump, the port brought up SECOND still stayed <NO-CARRIER> and passed
+no traffic (RX counter 0), while the first-up port worked - symmetric in either
+order. ethtool reported "Link detected:
+no" for that port even though dmesg printed "ethN: link up, speed 1000 Mb/s".
+
+That contradiction is the tell. This driver does not let phylib own the netdev
+carrier: it sets phydev->irq = PHY_MAC_INTERRUPT but never calls
+phy_mac_interrupt(), so phylib's state machine never runs phy_link_up/down and
+never touches netif_carrier. The driver's substitute, eth_stat_irq, updates
+phydev->link from the per-MAC hardware status and calls cns3xxx_adjust_link -
+but cns3xxx_adjust_link only records speed/duplex and prints, it never calls
+netif_carrier_*. The only carrier assertion in the whole driver is a single
+unconditional netif_carrier_on() in cns3xxx_eth_open(). ethtool's .get_link is
+ethtool_op_get_link, i.e. it returns netif_carrier_ok(), so "Link detected" is
+just that latch.
+
+With one port the latch is harmless. With two, the second port to come up goes
+through a link transition during bring-up (the switch re-syncs when the second
+MAC starts); nothing ever re-asserts its carrier afterwards, so it is left
+NO-CARRIER and the stack treats it as down - hence RX stays 0 regardless of the
+switch forwarding, which is why making mac_cfg[1] identical to mac_cfg[0] and
+replaying the VLAN table both changed nothing on the board.
+
+The fix makes cns3xxx_adjust_link drive the carrier from phydev->link
+(netif_carrier_on when link, netif_carrier_off when not). eth_stat_irq already
+keeps phydev->link in sync with the hardware per-MAC status for both ports and
+calls this function, so each port's carrier now follows its own real link. This
+is what a MAC adjust_link callback is supposed to do. Verified on the board:
+carrier now tracks the cable per port and eth0 is unaffected by eth1.
+
+--------------------------------------------------------------------------
+Fix 5 - RGMII clock skew for the second port (why eth1 RX stayed 0)
+--------------------------------------------------------------------------
+
+With link, carrier and forwarding all correct, eth1 still received nothing: its
+RX counter stayed 0 while TX worked. Reading the switch's per-MAC MIB counters
+ settled it - every MAC1 counter was zero under
+traffic: RXOK, RXCRC, RXDROP, RXARLDROP and VIDROP. A forwarding, VLAN or ARL
+drop would have shown up in one of the drop counters; a CRC/alignment error in
+RXCRC. All zero means MAC1 never clocked a single byte off the wire. That is an
+RGMII receive-path problem, not a switch one - which is why every earlier
+forwarding experiment (VLAN table, mac_cfg, ARL, promisc) changed nothing.
+
+RGMII needs a per-port RX/TX clock skew. The driver programs it only for MAC0:
+GMII_CLOCK_SKEW (0x50) sets MAC0 RXC delay (bits 5:4) and TXC delay (bits 7:6)
+to 1 in SLK_SKEW_CTRL, and leaves MAC1's fields at 0. The stock 2.6.35 driver
+sets this per port for the RTL8211E (cns3xxx_rxc_dly/cns3xxx_txc_dly in
+drivers/net/cns3xxx_pse_init/cns3xxx_phy.c), delay 1 for PHY addresses 1 and 2.
+MAC1's fields are RXC delay bits 13:12 and TXC delay bits 15:14, so delay 1 on
+each is 0x5000.
+
+The fix OR-s (1<<12)|(1<<14) into the clock-skew word when port 1 is present.
+Confirmed on the board: writing 0x5050 made MAC1
+RXOK start counting and eth1 pass traffic; the driver change bakes in the same
+value.
+
+--------------------------------------------------------------------------
+
+All five changes are gated by CONFIG_CNS3XXX_SECOND_ETH (default n). With the
+option off the generated code is byte-for-byte identical to the stock build;
+with it on, eth1 comes up with correct link, carrier and bidirectional traffic,
+and eth0 is unaffected. build-kernel.sh enables the option for the universal
+image; whitney_detect_model() (patch 0004) demotes a 1-Bay to one port at
+runtime, so the same image is correct on every chassis.
+
+diff -ur a/arch/arm/mach-cns3xxx/Kconfig b/arch/arm/mach-cns3xxx/Kconfig
+--- a/arch/arm/mach-cns3xxx/Kconfig
++++ b/arch/arm/mach-cns3xxx/Kconfig
+@@ -58,6 +58,22 @@
+ 
+ 	  Say N unless you know your board needs it.
+ 
++config CNS3XXX_SECOND_ETH
++        bool "Bring up the second Ethernet port"
++	depends on MACH_SEAGATE_CENTRAL
++	default n
++	help
++	  Enable eth1 on boards with a second RTL8211E PHY on the switch's
++	  MAC1, such as the Business Storage 2-Bay. This instantiates eth1 and
++	  configures everything MAC1 needs that the single-port stock setup
++	  omits: the MAC1 datapath clock, the real MDIO PHY addresses
++	  (MAC0=1, MAC1=2, off the RTL8211E broadcast address 0), per-MAC PHY
++	  auto-polling, per-port netdev carrier tracking, and the MAC1 RGMII
++	  clock skew. Verified on the Business Storage 2-Bay: eth1 comes up
++	  with link, carrier and bidirectional traffic, eth0 unaffected.
++
++	  Say N on single-port boards; it is harmless but pointless there.
++
+ config CNS3XXX_FAKE_SGNOTIFY_NODE
+         bool "Create a fake sgnotify node for Seagate Central"
+ 	depends on MACH_SEAGATE_CENTRAL
+diff -ur a/arch/arm/mach-cns3xxx/seagate.c b/arch/arm/mach-cns3xxx/seagate.c
+--- a/arch/arm/mach-cns3xxx/seagate.c
++++ b/arch/arm/mach-cns3xxx/seagate.c
+@@ -230,17 +230,50 @@
+  * network problems.
+  */
+ static struct cns3xxx_plat_info seagate_net_data = {  
++#ifdef CONFIG_CNS3XXX_SECOND_ETH
++	/*
++	 * EXPERIMENTAL second port. The 2-Bay has a second RTL8211E on MAC1.
++	 * The driver (cns3xxx_eth.c) enables the MAC1 datapath clock when it
++	 * sees bit 1 set here; without that eth1 is dead and drags eth0 down.
++	 */
++	.ports = 0x03,
++#else
+ 	.ports = 0x01,
++#endif
+ 	.hwaddr = {{0x02, 0x5e, 0x9a, 0x7e, 0xce, 0x00},
+ 		   {0x02, 0x5e, 0x9a, 0x7e, 0xce, 0x01},
+ 		   {0x02, 0x5e, 0x9a, 0x7e, 0xce, 0x02},
+ 		   {0x02, 0x5e, 0x9a, 0x7e, 0xce, 0x03}
+ 	},
++#ifdef CONFIG_CNS3XXX_SECOND_ETH
++	/*
++	 * MDIO PHY addresses of the two on-board RTL8211E chips. The stock
++	 * 2.6.35 driver uses address 1 for MAC0 and 2 for MAC1
++	 * (rtl8211_X2.h: probe_phy(0,1)/probe_phy(1,2); confirmed by the
++	 * stock power-off path rtl8211e_setup_wrap(0,0x1)/(1,0x2)).
++	 *
++	 * This matters because the RTL8211E treats MDIO address 0 as a
++	 * BROADCAST address: a read/write to address 0 is answered by every
++	 * PHY on the bus (MontaVista stock patch 1654, "Fixup MAC2 Phy
++	 * address"). With a single PHY, eth0 at address 0 happens to work
++	 * because the one chip answers the broadcast. With the second chip
++	 * present, address-0 traffic collides on both PHYs: eth1 shows no
++	 * link in phylib and passes no frames, and toggling eth1 up/down
++	 * disturbs eth0. Give each MAC its real, distinct PHY address, and
++	 * move the unused MAC2 off 0 to 5 as stock patch 1654 does.
++	 */
++	.phy = {
++		1,
++		2,
++		5,
++	},
++#else
+ 	.phy = {
+ 		0,
+ 		1,
+ 		2,
+ 	},
++#endif
+ };
+ 
+ static struct resource seagate_net_resource[] = {
+diff -ur a/drivers/net/ethernet/cavium/cns3xxx_eth.c b/drivers/net/ethernet/cavium/cns3xxx_eth.c
+--- a/drivers/net/ethernet/cavium/cns3xxx_eth.c
++++ b/drivers/net/ethernet/cavium/cns3xxx_eth.c
+@@ -651,9 +651,28 @@
+ 			port->speed = 0;
+ 			printk(KERN_INFO "%s: link down\n", dev->name);
+ 		}
++#ifdef CONFIG_CNS3XXX_SECOND_ETH
++		/*
++		 * Track the netdev carrier from the real per-MAC link state.
++		 * The driver otherwise sets carrier only once, unconditionally,
++		 * in cns3xxx_eth_open(), and phylib's own carrier path is
++		 * disabled here (phydev->irq = PHY_MAC_INTERRUPT with no
++		 * phy_mac_interrupt() call). With a single port that latch is
++		 * fine, but with two ports the second one to come up sees a
++		 * link transition during bring-up and, because nothing ever
++		 * re-asserts carrier, is left stuck NO-CARRIER even though its
++		 * MAC reports link up. eth_stat_irq keeps phydev->link in sync
++		 * with the hardware per-MAC status and calls us, so drive the
++		 * carrier from it here.
++		 */
++		netif_carrier_off(dev);
++#endif
+ 		return;
+ 	}
+ 
++#ifdef CONFIG_CNS3XXX_SECOND_ETH
++	netif_carrier_on(dev);
++#endif
+ 	if (port->speed == phydev->speed && port->duplex == phydev->duplex)
+ 		return;
+ 
+@@ -1830,6 +1849,27 @@
+ 	    do_new_mac = 1;
+ 	}
+ #endif
++
++#ifdef CONFIG_CNS3XXX_SECOND_ETH
++	/*
++	 * One image, variable port count. The board file defaults plat->ports
++	 * to the two-port layout (MAC0 PHY 1, MAC1 PHY 2); the 1-Bay has no MAC1
++	 * PHY, so demote to a single port before the loop below reads
++	 * plat->ports / plat->phy[]. The model comes from whitney_detect_model()
++	 * in the board file (cmdline whitney_model= > u-boot model_name env >
++	 * 2-Bay fallback) - the same detection the LED/button maps use - so there
++	 * is no second env parser here. Only a 1-Bay demotes; a 2/4-Bay (or an
++	 * undetermined model, which falls back to 2-Bay) keeps both ports. The
++	 * stock 1-Bay wires MAC0 to PHY address 1 (RTL8211_MAC0_PHYADDR1 ->
++	 * probe_phy(0,1)), which is what phy[0]=1 already is in the two-port
++	 * layout, so only ports needs changing.
++	 */
++	if (whitney_detect_model() == WHITNEY_1BAY) {
++		plat->ports = 0x01;
++		printk(KERN_INFO
++		       "cns3xxx_eth: 1-Bay detected, bringing up eth0 only\n");
++	}
++#endif
+ 	
+ 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+ 	regs = devm_ioremap_resource(&pdev->dev, res);
+@@ -1964,7 +2004,14 @@
+ 	//>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+ 	//The magic configuration values for Seagate Personal Cloud	
+ 	__raw_writel(0x5fbe79, regs+4*3);       // mac_cfg[0] - uboot 0043a619 / 0043a515
++#ifdef CONFIG_CNS3XXX_SECOND_ETH
++	/* Only program MAC1 when port 1 is actually brought up, otherwise a
++	 * single-port build is left byte-for-byte identical. */
++	if (plat->ports & (1 << 1))
++		__raw_writel(0x47be7a, regs+4*4);   // mac_cfg[1] - uboot 0043a61a / 0043a516
++#else
+ 	__raw_writel(0x47be7a, regs+4*4);       // mac_cfg[1] - uboot 0043a61a / 0043a516
++#endif
+ /*	__raw_writel(0x47a516, regs+4*6);       // mac_cfg[3] */
+ 	__raw_writel(0x47a516, regs+4*6);       // mac_cfg[3] - uboot 0047a516
+ 	__raw_writel(0x000203, regs+4*34);      // arl_vlan_cmd
+@@ -1976,10 +2023,66 @@
+ 
+ 	//Those magic is from U-boot, the following is required!
+ 	temp = GMII_CLOCK_SKEW;
++#ifdef CONFIG_CNS3XXX_SECOND_ETH
++	/*
++	 * GMII_CLOCK_SKEW (0x50) only programs the RGMII clock skew for MAC0
++	 * (RXC delay bits 5:4 = 1, TXC delay bits 7:6 = 1). The second port
++	 * needs its own RGMII RX/TX delay or MAC1 clocks in nothing from the
++	 * wire: on the board every MAC1 MIB counter stayed 0 under traffic
++	 * (RXOK/RXCRC/RXDROP/ARLDROP/VIDROP all zero), i.e. not a forwarding
++	 * or filter drop - the receiver simply never saw a byte. The stock
++	 * 2.6.35 driver sets this per port for the RTL8211E
++	 * (cns3xxx_rxc_dly/txc_dly, drivers/net/cns3xxx_pse_init/cns3xxx_phy.c):
++	 * delay 1 for both PHY addresses 1 and 2. In SLK_SKEW_CTRL the MAC1
++	 * fields are RXC delay bits 13:12 and TXC delay bits 15:14, so delay 1
++	 * on each is 0x5000. Verified on the board: with 0x5000 OR-ed in, MAC1
++	 * RXOK starts counting and eth1 passes traffic.
++	 */
++	if (plat->ports & (1 << 1))
++		temp |= (1 << 12) | (1 << 14);  /* MAC1 RXC + TXC delay = 1 */
++#endif
+ 	__raw_writel(temp, &mdio_regs->clk_skew_ctrl);
+ 	
+ 	temp = __raw_readl(&mdio_regs->phy_auto_addr);
++#ifdef CONFIG_CNS3XXX_SECOND_ETH
++	/*
++	 * Set up the switch for every instantiated port, not just MAC0. The
++	 * stock bertofurth driver only ever enables MAC0 here and relies on
++	 * u-boot having configured MAC0's clock AND PHY auto-polling; u-boot
++	 * brings up a single port, so MAC1 is left with neither. Both live in
++	 * this phy_auto_addr register (layout from the stock cns3xxx_phy.c):
++	 *
++	 *   MAC0: poll-addr bits 4:0,  poll-enable bit 5,  clock bit 7
++	 *   MAC1: poll-addr bits 12:8, poll-enable bit 13, clock bit 15
++	 *   MAC2: poll-addr bits 20:16,poll-enable bit 21, clock bit 23
++	 *
++	 * The clock gates the MAC datapath; the auto-poll address/enable tell
++	 * the switch which MDIO PHY to poll for each MAC's link/speed/duplex,
++	 * which eth_stat_irq reads out of mac_cfg[] and feeds to phylib.
++	 *
++	 * phy[] holds the MDIO address of each port's PHY (MAC0=1, MAC1=2 on
++	 * this board). Program only the ports present in plat->ports; the CPU
++	 * port MAC2 has no external PHY so its auto-poll stays disabled (its
++	 * address field is still moved off the RTL8211E broadcast address 0).
++	 */
++	if (plat->ports & (1 << 0)) {
++		temp |= MAC0_CLOCK_ENABLE;
++		temp &= ~0x1f;
++		temp |= (plat->phy[0] & 0x1f);     /* MAC0 poll address */
++		temp |= (1 << 5);                  /* MAC0 poll enable  */
++	}
++	if (plat->ports & (1 << 1)) {
++		temp |= MAC1_CLOCK_ENABLE;
++		temp &= ~(0x1f << 8);
++		temp |= ((plat->phy[1] & 0x1f) << 8);  /* MAC1 poll address */
++		temp |= (1 << 13);                     /* MAC1 poll enable  */
++	}
++	/* Keep the unused MAC2 (CPU port) poll address off the broadcast 0. */
++	temp &= ~(0x1f << 16);
++	temp |= ((plat->phy[2] & 0x1f) << 16);
++#else
+ 	temp |= MAC0_CLOCK_ENABLE;
++#endif
+ 	__raw_writel(temp, &mdio_regs->phy_auto_addr);
+ 
+ 	if (cns3xxx_proc_dir) {

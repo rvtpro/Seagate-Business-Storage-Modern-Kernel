@@ -1,0 +1,260 @@
+cns3xxx: add suspend-to-RAM (platform_suspend_ops) so a timed rtcwake works.
+
+systemctl suspend failed because the 6.1 mach-cns3xxx pm.c never registered any
+platform_suspend_ops with the PM core: there was no .enter callback for
+PM_SUSPEND_MEM, so suspend-to-RAM was reported unsupported. The stock 2.6.35
+kernel implemented this in arch/arm/mach-cns3xxx/pm.c (cns_pwr_doze() +
+cnw_suspend_ops registered from cns_pm_init); the port to bertofurth's 6.1 tree
+dropped the whole suspend half and kept only the clock/power helpers and the
+/proc debug interface.
+
+This re-adds the suspend path, guarded by CONFIG_SUSPEND, as a port of the stock
+non-AMP doze sequence, with one addition that 6.1 requires (see below). All
+register and IRQ symbols already exist in <linux/platform_data/cns3xxx.h>
+(PM_WU_CTRL0/1_REG, CNS3XXX_PWR_CPU_MODE_DOZE/DFS, PM_HS_CFG_REG_MASK_SUPPORT),
+cns3xxx.h (IRQ_CNS3XXX_PMU/SW_STATUS/RTC/GPIOA, the GIC dist/cpu base virt) and
+<linux/irqchip/arm-gic.h> (GIC_DIST_ENABLE_SET, GIC_CPU_CTRL/PRIMASK, GICD/GICC
+ENABLE), so no new definitions are introduced.
+
+The 6.1 twist (first on-board attempt). The first
+version of this patch did a bare, stock-style write of the GIC distributor
+enable-set followed by WFI. On the board "systemctl suspend" entered suspend,
+froze tasks, synced the disks, printed "ata2.00: Entering standby power mode" and
+then the console died and the device never came back - a dead hang, buttons did
+nothing. Root cause: in 6.1 the mainline GIC irqchip carries
+IRQCHIP_MASK_ON_SUSPEND and IRQCHIP_SKIP_SET_WAKE and has no .irq_set_wake, so
+suspend_device_irqs() - which runs BEFORE suspend_ops->enter() - masks every GIC
+line in the distributor and refuses to arm any as a wake source (enable_irq_wake
+is a no-op on GIC lines). The stock code assumed its enabled lines stayed
+enabled; under 6.1 they are masked out from under it. So this version adds
+cns3xxx_gic_arm_wakeup(), called from inside .enter (IRQs already off): it
+re-asserts in the GIC distributor exactly the lines we armed in the PMU, and
+makes sure the distributor and the CPU interface are enabled and the CPU-
+interface priority mask is open, so a hardware wake source can reach the CPU and
+break the WFI. (WFI wakes on a pending CPU-interface interrupt regardless of the
+CPSR I bit; the IRQ is taken later, after arch_suspend_enable_irqs() on resume.)
+
+What actually wakes the board - and the real reason the bare test looked hung.
+Of the armed lines, only the RTC alarm is a wake source userspace can
+realistically make fire. The front-panel buttons are NOT wake sources: they are
+registered via gpio-keys without .wakeup, and neither the mainline GIC nor the
+gpio-cns3xxx irqchip implements .irq_set_wake, so they cannot be armed. This is
+exactly how the stock firmware behaved: its user-facing sleep
+(stock/power/usr-sbin-power_down) always ran "rtcwake -d /dev/rtc0 -m mem -s N",
+i.e. a TIMED sleep that programs an RTC alarm. rtc-cns3xxx in this tree supports
+the alarm (cns3xxx_rtc_setalarm arms the RTC match IRQ), so rtcwake sets it, the
+alarm fires after N seconds, the re-asserted RTC GIC line reaches the CPU and the
+WFI returns. A bare "systemctl suspend" with no alarm programmed sleeps with
+nothing scheduled to wake it - which is why it looked like a hang. The supported
+usage is "rtcwake -m mem -s N" (or: set /sys/class/rtc/rtc0/wakealarm, then
+suspend).
+
+Other notes:
+  - AMP (second data-plane core) hooks are NOT ported: our config is plain SMP.
+    The PM core parks the secondary CPU through the normal suspend path before
+    .enter, so only CPU0 is live by then - the state the stock non-AMP path
+    assumed.
+  - disable_rtl_phy_action/enable_rtl_phy_action were optional stock hooks that
+    nothing in this tree sets; dropped to avoid dead exported symbols.
+  - .valid = suspend_valid_only_mem: mem-only S2R, no standby/freeze.
+
+Not yet re-verified on the board after the GIC-rearm fix. Expected: "rtcwake -m
+mem -s N" sleeps and auto-wakes after N seconds. CONFIG_SUSPEND also has to be on
+in the build (build-kernel.sh); the base config had it off.
+
+--- a/arch/arm/mach-cns3xxx/pm.c
++++ b/arch/arm/mach-cns3xxx/pm.c
+@@ -14,6 +14,10 @@
+ #include <linux/seq_file.h>
+ #include <linux/proc_fs.h>
+ #include <linux/cpufreq.h>
++#ifdef CONFIG_SUSPEND
++#include <linux/suspend.h>
++#include <linux/irqchip/arm-gic.h>
++#endif
+ 
+ extern int cns3xxx_set_periodic(struct clock_event_device *clk);
+ 
+@@ -187,6 +191,172 @@
+ }
+ EXPORT_SYMBOL(cns3xxx_pwr_mode);
+ 
++#ifdef CONFIG_SUSPEND
++
++#define WFI() \
++asm volatile("mov r0, #0\n" \
++	"mcr p15, 0, r0, c7, c10, 5\n" \
++	"mcr p15, 0, r0, c7, c10, 4\n" \
++	"mcr p15, 0, r0, c7, c0, 4\n");
++
++/*
++ * Wake-up source programming. The PMU has two 32-bit wake-up control registers
++ * (PM_WU_CTRL0/1_REG). A set bit lets the corresponding GIC interrupt (numbered
++ * from IRQ_TC11MP_GIC_START) pull the CPU out of a low-power mode. Ported from
++ * the stock 2.6.35 pm.c, unchanged.
++ */
++static void cns3xxx_wakeup_clean(void)
++{
++	writel(0x0, (void __iomem *)(CNS3XXX_PM_BASE_VIRT + 0x028)); /* WU_CTRL0 */
++	writel(0x0, (void __iomem *)(CNS3XXX_PM_BASE_VIRT + 0x02C)); /* WU_CTRL1 */
++}
++
++static void cns3xxx_wakeup_set(unsigned int id)
++{
++	u32 offset, data;
++	void __iomem *addr;
++
++	/* sanity check: only GIC-sourced lines can be wake-up sources */
++	if ((IRQ_CNS3XXX_PMU > id) || (IRQ_CNS3XXX_EXTERNAL_PIN2 < id))
++		return;
++
++	offset = (id - IRQ_TC11MP_GIC_START);
++
++	if (offset & 0x20)
++		addr = (void __iomem *)(CNS3XXX_PM_BASE_VIRT + 0x02C); /* WU_CTRL1 */
++	else
++		addr = (void __iomem *)(CNS3XXX_PM_BASE_VIRT + 0x028); /* WU_CTRL0 */
++
++	data = readl(addr);
++	data |= (0x1 << (offset & 0x1f));
++	writel(data, addr);
++}
++
++/*
++ * Save/restore the PLL and clock-gate state around the WFI. On a PCI-enabled
++ * build the PCIe reference clocks are gated off before sleeping and restored on
++ * resume (stock CNS_PWR_CLK_MASK_PCI = bits 17,18). CNS_PWR_PLL_MASK is 0 in the
++ * stock source, so the PLL word is saved and restored unchanged.
++ */
++#ifdef CONFIG_PCI
++#define CNS_PWR_CLK_MASK_PCI	((0x1 << 17) | (0x1 << 18))
++#endif
++#define CNS_PWR_PLL_MASK	0
++
++static u32 cns3xxx_clk_save;
++static u32 cns3xxx_pll_save;
++
++static void cns_pwr_pre_change(void)
++{
++	cns3xxx_clk_save = readl((void __iomem *)(CNS3XXX_PM_BASE_VIRT + 0x00));
++	cns3xxx_pll_save = readl((void __iomem *)(CNS3XXX_PM_BASE_VIRT + 0x1C));
++
++#ifdef CONFIG_PCI
++	writel(cns3xxx_clk_save & ~(CNS_PWR_CLK_MASK_PCI),
++	       (void __iomem *)(CNS3XXX_PM_BASE_VIRT + 0x00));
++#endif
++	writel(cns3xxx_pll_save | (CNS_PWR_PLL_MASK),
++	       (void __iomem *)(CNS3XXX_PM_BASE_VIRT + 0x1C));
++}
++
++static void cns_pwr_post_change(void)
++{
++	writel(cns3xxx_pll_save, (void __iomem *)(CNS3XXX_PM_BASE_VIRT + 0x1C));
++	udelay(300); /* Wait 300us for the PLL output clock to lock. */
++	writel(cns3xxx_clk_save, (void __iomem *)(CNS3XXX_PM_BASE_VIRT + 0x00));
++}
++
++/*
++ * Re-assert the GIC so a hardware wake source can break the WFI.
++ *
++ * This is the crucial difference from the stock 2.6.35 kernel. In 6.1 the
++ * mainline GIC irqchip carries IRQCHIP_MASK_ON_SUSPEND and IRQCHIP_SKIP_SET_WAKE
++ * and offers no .irq_set_wake, so suspend_device_irqs() - which runs BEFORE this
++ * .enter callback - masks every GIC line in the distributor and refuses to arm
++ * any as a wake source (enable_irq_wake() is a no-op on GIC lines). The stock
++ * code assumed the lines it enabled stayed enabled; here they have just been
++ * masked out from under us. So, from inside .enter (IRQs already locally off),
++ * physically re-enable in the distributor exactly the lines we armed in the PMU,
++ * make sure the distributor and the CPU interface are up and the CPU-interface
++ * priority mask is open, so that when the source (the RTC alarm) asserts, it
++ * reaches the CPU interface and wakes the WFI. The WFI wakes on a pending CPU
++ * interface interrupt regardless of the CPSR I bit; the IRQ itself is taken
++ * later, after arch_suspend_enable_irqs() on resume.
++ */
++static void cns3xxx_gic_arm_wakeup(void)
++{
++	void __iomem *dist = (void __iomem *)CNS3XXX_TC11MP_GIC_DIST_BASE_VIRT;
++	void __iomem *cpu  = (void __iomem *)CNS3XXX_TC11MP_GIC_CPU_BASE_VIRT;
++
++	/* enable-set (+0x100): 0x00020809 = hwirqs 0 (PMU), 3 (RTC), 11 (GPIOA),
++	 * 17 (switch status) relative to IRQ_TC11MP_GIC_START (= GIC INTID 32..). */
++	writel(0x00020809, dist + GIC_DIST_ENABLE_SET + 4); /* bank 1: INTID 32-63 */
++
++	/* keep the distributor and the local CPU interface enabled, and open the
++	 * priority mask so the armed lines are not filtered out. */
++	writel(GICD_ENABLE, dist + GIC_DIST_CTRL);
++	writel(0xf0, cpu + GIC_CPU_PRIMASK);
++	writel(GICC_ENABLE, cpu + GIC_CPU_CTRL);
++}
++
++/*
++ * cns_pwr_doze - the actual suspend-to-RAM sequence.
++ *
++ * Put the CPU in DOZE mode, arm the PMU wake-up sources (PMU, switch status,
++ * RTC, GPIOA), re-assert those lines in the GIC (see cns3xxx_gic_arm_wakeup for
++ * why this is needed in 6.1), drop the PCIe reference clocks, WFI, then restore
++ * clocks and return to DFS. This is the stock non-AMP path; the AMP data-plane
++ * handshake is intentionally omitted because this build is plain SMP and the PM
++ * core has already parked the secondary CPU by the time we get here.
++ *
++ * IMPORTANT - what actually wakes the board: of the armed lines, only the RTC
++ * alarm is a wake source that userspace can realistically make fire. The front-
++ * panel buttons are NOT registered as wake sources (and the mainline GIC/GPIO
++ * irqchips cannot arm them as such), exactly as in the stock firmware - whose
++ * user-facing sleep (stock/power/usr-sbin-power_down) always used
++ * "rtcwake -d /dev/rtc0 -m mem -s N", i.e. a TIMED sleep with an RTC alarm.
++ * Running a bare "systemctl suspend" with no alarm programmed therefore sleeps
++ * with nothing scheduled to wake it and looks hung - that is expected. Use
++ * "rtcwake -m mem -s N" (or set an RTC wakealarm, then suspend).
++ */
++static void cns_pwr_doze(void)
++{
++	/* Set DOZE mode */
++	cns3xxx_pwr_mode(CNS3XXX_PWR_CPU_MODE_DOZE);
++
++	/* set wake-up interrupt sources in the PMU */
++	cns3xxx_wakeup_clean();
++	cns3xxx_wakeup_set(IRQ_CNS3XXX_PMU);
++	cns3xxx_wakeup_set(IRQ_CNS3XXX_SW_STATUS);
++	cns3xxx_wakeup_set(IRQ_CNS3XXX_RTC);
++	cns3xxx_wakeup_set(IRQ_CNS3XXX_GPIOA);
++
++	/* re-assert the same lines in the GIC after the suspend framework masked
++	 * them, and make sure the GIC can deliver them to this CPU. */
++	cns3xxx_gic_arm_wakeup();
++
++	/* Let the CPU enter WFI with clocks saved/dropped, then restore. */
++	cns_pwr_pre_change();
++	WFI();
++	cns_pwr_post_change();
++
++	/* back to normal run mode */
++	cns3xxx_pwr_mode(CNS3XXX_PWR_CPU_MODE_DFS);
++}
++
++static int cns_suspend_enter(suspend_state_t state)
++{
++	cns_pwr_doze();
++	return 0;
++}
++
++static const struct platform_suspend_ops cns_suspend_ops = {
++	.enter = cns_suspend_enter,
++	.valid = suspend_valid_only_mem,
++};
++
++#endif /* CONFIG_SUSPEND */
++
+ atomic_t usb_pwr_ref = ATOMIC_INIT(0);
+ EXPORT_SYMBOL(usb_pwr_ref);
+ 
+@@ -616,6 +786,9 @@
+ 
+     cns3xxx_lp_hs(PM_HS_CFG_REG_MASK_SUPPORT);
+     cns3xxx_pm_proc_init();
++#ifdef CONFIG_SUSPEND
++    suspend_set_ops(&cns_suspend_ops);
++#endif
+     return 0;
+ }
+         

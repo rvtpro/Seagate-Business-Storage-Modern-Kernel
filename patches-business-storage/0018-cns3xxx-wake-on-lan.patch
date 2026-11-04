@@ -1,0 +1,344 @@
+cns3xxx: Wake-on-LAN (magic packet) via the RTL8211E PHY
+
+The PHY, not the SoC switch, recognises the magic packet while the SoC is
+powered off and pulses PMEB, which the board turns into "power on". The
+stock firmware arms it from cns3xxx_gpio_power_off() (pse_init.c); this is
+the ethtool/phylib version of the same sequence.
+
+realtek.c:
+  - RTL8211E get_wol/set_wol (WAKE_MAGIC only), registers per the stock
+    rtl8211e_wol_enable(): ext page 0x07, sub-page 0x6d (events, length,
+    PMEB pulse) and 0x6e (MAC). The MAC comes from the attached netdev's
+    current dev_addr (cf. stock 1669).
+
+cns3xxx_eth.c:
+  - ethtool get_wol/set_wol forward to phylib and keep dev->wol_enabled,
+    so phy_suspend() leaves the PHY powered (replaces stock 1640).
+  - probe resets the PHY's WoL state to "off": the PHY keeps its registers
+    across power-off/reboot, so ethtool would otherwise show stale "g".
+  - platform .shutdown, only for SYSTEM_POWER_OFF, handles every port like
+    the stock code: close it, switch the RTL8211E RGMII pads off. A port
+    with WoL enabled is also forced to 10 Mbit half without autoneg, with
+    power-down cleared and WoL re-armed with the current MAC; a port
+    without WoL gets its PHY powered down. Then stop the MAC clocks and
+    PHY auto-polling.
+
+Use: ethtool -s eth0 wol g; poweroff; send a magic packet to the MAC.
+diff -ruN a/drivers/net/ethernet/cavium/cns3xxx_eth.c b/drivers/net/ethernet/cavium/cns3xxx_eth.c
+--- a/drivers/net/ethernet/cavium/cns3xxx_eth.c	2026-11-29 20:09:47.535385944 +0200
++++ b/drivers/net/ethernet/cavium/cns3xxx_eth.c	2026-12-03 01:14:20.503512180 +0200
+@@ -21,6 +21,7 @@
+ #include <linux/phy.h>
+ #include <linux/platform_device.h>
+ #include <linux/proc_fs.h>
++#include <linux/rtnetlink.h>
+ #include <linux/platform_data/cns3xxx.h>
+ #include <linux/skbuff.h>
+ 
+@@ -1230,8 +1231,40 @@
+ 	return phy_start_aneg(port->phydev);
+ }
+ 
++/*
++ * Wake-on-LAN is done entirely by the PHY: it watches for a magic packet
++ * addressed to our MAC while the SoC is powered off and pulses its PMEB
++ * pin, which the board wiring turns into "power on". The SoC switch takes
++ * no part in it, so these only forward to phylib (RTL8211E: realtek.c).
++ */
++static void cns3xxx_get_wol(struct net_device *dev, struct ethtool_wolinfo *wol)
++{
++	struct port *port = netdev_priv(dev);
++
++	wol->supported = 0;
++	wol->wolopts = 0;
++	if (port->phydev)
++		phy_ethtool_get_wol(port->phydev, wol);
++}
++
++static int cns3xxx_set_wol(struct net_device *dev, struct ethtool_wolinfo *wol)
++{
++	struct port *port = netdev_priv(dev);
++	int ret;
++
++	if (!port->phydev)
++		return -EOPNOTSUPP;
++	ret = phy_ethtool_set_wol(port->phydev, wol);
++	if (!ret)
++		/* Keeps phylib from powering the PHY down on suspend/close */
++		dev->wol_enabled = !!wol->wolopts;
++	return ret;
++}
++
+ static struct ethtool_ops cns3xxx_ethtool_ops = {
+ 	.get_drvinfo = cns3xxx_get_drvinfo,
++	.get_wol = cns3xxx_get_wol,
++	.set_wol = cns3xxx_set_wol,
+ 	.get_ringparam = cns3xxx_get_ringparam,
+ 	.set_ringparam = cns3xxx_set_ringparam,
+ //	.get_rx_csum = cns3xxx_get_rx_csum,
+@@ -1985,6 +2018,17 @@
+ 		}
+ 
+ 		port->phydev->irq = PHY_MAC_INTERRUPT;
++		/*
++		 * The PHY keeps its WoL registers across a power-off and a
++		 * reboot (standby power). Start from "WoL off", so that
++		 * "ethtool" shows the truth and only what the user enabled
++		 * is armed at the next power-off.
++		 */
++		{
++			struct ethtool_wolinfo wol = { .cmd = ETHTOOL_SWOL };
++
++			phy_ethtool_set_wol(port->phydev, &wol);
++		}
+ 
+ 		if ((err = register_netdev(dev))) {
+ 			phy_disconnect(port->phydev);
+@@ -2136,10 +2180,99 @@
+ 	return 0;
+ }
+ 
++/*
++ * Prepare the ports for power-off. Mirrors the stock cns3xxx_gpio_power_off()
++ * (logs/srn02d-oem-test-poweroff.log), which treats BOTH PHYs the same way.
++ *
++ * Runs from device_shutdown(), i.e. before pm_power_off() pulls gpio 7, and
++ * only for a real power-off: after a reboot the PHYs must be left alone.
++ *
++ * The PHYs keep their standby power when the SoC goes off, so every PHY has
++ * to be put in a defined state, not just the ones armed for Wake-on-LAN.
++ * An idle PHY left with its link up keeps driving the RGMII pins of an
++ * unpowered SoC (observed: with only one port armed, no port came back).
++ *
++ * For every port:
++ *  - close it;
++ *  - RTL8211E: switch the RGMII pads off (stock does it for both PHYs).
++ * Port with WoL enabled:
++ *  - force the PHY to 10 Mbit half duplex without autonegotiation, the
++ *    state the stock firmware leaves it in, and clear power-down;
++ *  - program the WoL block again, so the MAC address in the PHY is the one
++ *    the netdev has now, not the one it had when "ethtool -s wol g" ran.
++ * Port without WoL:
++ *  - power the PHY down.
++ * Finally stop the switch MAC clocks and the hardware PHY polling, so the
++ * switch no longer touches the PHYs.
++ */
++#define PHY_ID_RTL8211E		0x001cc915
++
++static void eth_shutdown(struct platform_device *pdev)
++{
++	u32 temp;
++	int i;
++
++	if (system_state != SYSTEM_POWER_OFF)
++		return;
++
++	for (i = 0; i < 4; i++) {
++		struct port *port = switch_port_tab[i];
++		struct ethtool_wolinfo wol = { .cmd = ETHTOOL_GWOL };
++		struct phy_device *phydev;
++		bool armed;
++
++		if (!port || !port->phydev)
++			continue;
++		phydev = port->phydev;
++
++		phy_ethtool_get_wol(phydev, &wol);
++		armed = !!(wol.wolopts & WAKE_MAGIC);
++
++		rtnl_lock();
++		dev_close(port->netdev);
++		rtnl_unlock();
++
++		if (armed) {
++			phy_modify(phydev, MII_BMCR,
++				   BMCR_ANENABLE | BMCR_SPEED1000 |
++				   BMCR_SPEED100 | BMCR_FULLDPLX |
++				   BMCR_PDOWN | BMCR_ISOLATE, 0);
++
++			wol.wolopts = WAKE_MAGIC;
++			if (phy_ethtool_set_wol(phydev, &wol)) {
++				netdev_warn(port->netdev,
++					    "cannot arm Wake-on-LAN\n");
++				armed = false;
++			}
++		}
++
++		if (phydev->phy_id == PHY_ID_RTL8211E) {
++			/* WoL sub-page 0x6d, reg 0x19: pads off (stock) */
++			phy_write_paged(phydev, 0x07, 0x1e, 0x6d);
++			phy_write_paged(phydev, 0x07, 0x19, 0x1);
++		}
++
++		if (armed) {
++			netdev_info(port->netdev,
++				    "Wake-on-LAN armed for power-off\n");
++		} else {
++			phy_modify(phydev, MII_BMCR, 0, BMCR_PDOWN);
++			netdev_info(port->netdev,
++				    "PHY powered down for power-off\n");
++		}
++	}
++
++	temp = __raw_readl(&mdio_regs->phy_auto_addr);
++	temp &= ~(MAC0_CLOCK_ENABLE | MAC1_CLOCK_ENABLE | MAC2_CLOCK_ENABLE |
++		  (1 << 5) | (1 << 13) | (1 << 21));
++	__raw_writel(temp, &mdio_regs->phy_auto_addr);
++}
++
+ static struct platform_driver cns3xxx_eth_driver = {
+ 	.driver.name	= DRV_NAME,
+ 	.probe		= eth_init_one,
+ 	.remove		= eth_remove_one,
++	.shutdown	= eth_shutdown,
+ };
+ 
+ static int __init eth_init_module(void)
+diff -ruN a/drivers/net/phy/realtek.c b/drivers/net/phy/realtek.c
+--- a/drivers/net/phy/realtek.c	2026-11-29 20:09:47.532992464 +0200
++++ b/drivers/net/phy/realtek.c	2026-12-03 01:14:20.505656496 +0200
+@@ -8,6 +8,8 @@
+  * Copyright (c) 2004 Freescale Semiconductor, Inc.
+  */
+ #include <linux/bitops.h>
++#include <linux/etherdevice.h>
++#include <linux/netdevice.h>
+ #include <linux/of.h>
+ #include <linux/phy.h>
+ #include <linux/module.h>
+@@ -222,6 +224,126 @@
+ 	return err;
+ }
+ 
++/*
++ * RTL8211E Wake-on-LAN (magic packet only).
++ *
++ * The WoL block sits behind extension page 0x07: register 0x1e selects a
++ * sub-page and registers 0x15..0x19 are then the WoL registers of that
++ * sub-page. The layout is taken from the Seagate/Cavium stock driver
++ * (rtl8211e_wol_enable() in cns3xxx_pse_init/pse_init.c); there is no
++ * public datasheet for it.
++ *
++ *   sub-page 0x6d: 0x15 event enable (bit 12 = magic packet)
++ *                  0x16 max packet length / reset (bit 15)
++ *                  0x18 PMEB pulse mode (0x7 = pulse low)
++ *   sub-page 0x6e: 0x15..0x17 MAC address, two bytes per register,
++ *                  least significant byte first
++ */
++#define RTL8211E_WOL_PAGE		0x07
++#define RTL8211E_WOL_SUBPAGE_SEL	0x1e
++#define RTL8211E_WOL_SUBPAGE_CTRL	0x6d
++#define RTL8211E_WOL_SUBPAGE_MAC	0x6e
++#define RTL8211E_WOL_EVENTS		0x15
++#define RTL8211E_WOL_LENGTH		0x16
++#define RTL8211E_WOL_PULSE		0x18
++#define RTL8211E_WOL_EVENT_MAGIC	BIT(12)
++#define RTL8211E_WOL_RESET		0x9fff
++#define RTL8211E_WOL_MAX_LEN		0x1fff
++#define RTL8211E_WOL_PULSE_LOW		0x7
++
++static void rtl8211e_get_wol(struct phy_device *phydev,
++			     struct ethtool_wolinfo *wol)
++{
++	int oldpage, val;
++
++	wol->supported = WAKE_MAGIC;
++	wol->wolopts = 0;
++
++	oldpage = phy_select_page(phydev, RTL8211E_WOL_PAGE);
++	if (oldpage < 0)
++		goto out;
++
++	val = __phy_write(phydev, RTL8211E_WOL_SUBPAGE_SEL,
++			  RTL8211E_WOL_SUBPAGE_CTRL);
++	if (val < 0)
++		goto out;
++	val = __phy_read(phydev, RTL8211E_WOL_EVENTS);
++	if (val >= 0 && (val & RTL8211E_WOL_EVENT_MAGIC))
++		wol->wolopts = WAKE_MAGIC;
++out:
++	phy_restore_page(phydev, oldpage, 0);
++}
++
++static int rtl8211e_set_wol(struct phy_device *phydev,
++			    struct ethtool_wolinfo *wol)
++{
++	const u8 *mac;
++	int oldpage, ret;
++
++	if (wol->wolopts & ~WAKE_MAGIC)
++		return -EOPNOTSUPP;
++
++	oldpage = phy_select_page(phydev, RTL8211E_WOL_PAGE);
++	if (oldpage < 0)
++		return phy_restore_page(phydev, oldpage, oldpage);
++
++	ret = __phy_write(phydev, RTL8211E_WOL_SUBPAGE_SEL,
++			  RTL8211E_WOL_SUBPAGE_CTRL);
++	if (ret < 0)
++		goto out;
++
++	if (!(wol->wolopts & WAKE_MAGIC)) {
++		ret = __phy_modify(phydev, RTL8211E_WOL_EVENTS,
++				   RTL8211E_WOL_EVENT_MAGIC, 0);
++		goto out;
++	}
++
++	if (!phydev->attached_dev) {
++		ret = -ENODEV;
++		goto out;
++	}
++	mac = phydev->attached_dev->dev_addr;
++	if (!is_valid_ether_addr(mac)) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	/* Reset the WoL logic */
++	ret = __phy_write(phydev, RTL8211E_WOL_LENGTH, RTL8211E_WOL_RESET);
++	if (ret < 0)
++		goto out;
++
++	/* Station address to match the magic packet against */
++	ret = __phy_write(phydev, RTL8211E_WOL_SUBPAGE_SEL,
++			  RTL8211E_WOL_SUBPAGE_MAC);
++	if (ret < 0)
++		goto out;
++	ret = __phy_write(phydev, 0x15, mac[0] | (mac[1] << 8));
++	if (ret < 0)
++		goto out;
++	ret = __phy_write(phydev, 0x16, mac[2] | (mac[3] << 8));
++	if (ret < 0)
++		goto out;
++	ret = __phy_write(phydev, 0x17, mac[4] | (mac[5] << 8));
++	if (ret < 0)
++		goto out;
++
++	/* Max length, pulse low on PMEB, enable the magic packet event */
++	ret = __phy_write(phydev, RTL8211E_WOL_SUBPAGE_SEL,
++			  RTL8211E_WOL_SUBPAGE_CTRL);
++	if (ret < 0)
++		goto out;
++	ret = __phy_write(phydev, RTL8211E_WOL_LENGTH, RTL8211E_WOL_MAX_LEN);
++	if (ret < 0)
++		goto out;
++	ret = __phy_write(phydev, RTL8211E_WOL_PULSE, RTL8211E_WOL_PULSE_LOW);
++	if (ret < 0)
++		goto out;
++	ret = __phy_write(phydev, RTL8211E_WOL_EVENTS, RTL8211E_WOL_EVENT_MAGIC);
++out:
++	return phy_restore_page(phydev, oldpage, ret);
++}
++
+ static int rtl8211f_config_intr(struct phy_device *phydev)
+ {
+ 	u16 val;
+@@ -915,6 +1037,8 @@
+ 		.config_init	= &rtl8211e_config_init,
+ 		.config_intr	= &rtl8211e_config_intr,
+ 		.handle_interrupt = rtl821x_handle_interrupt,
++		.get_wol	= rtl8211e_get_wol,
++		.set_wol	= rtl8211e_set_wol,
+ 		.suspend	= genphy_suspend,
+ 		.resume		= genphy_resume,
+ 		.read_page	= rtl821x_read_page,
