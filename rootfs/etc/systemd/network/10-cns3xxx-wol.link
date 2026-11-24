@@ -1,0 +1,6 @@
+[Match]
+Driver=cns3xxx_eth
+OriginalName=eth0
+
+[Link]
+WakeOnLan=magic

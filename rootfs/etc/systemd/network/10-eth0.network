@@ -1,0 +1,21 @@
+# Primary port. Brought up at boot; DHCPv4 + IPv6 (RA/SLAAC, DHCPv6 if the RA asks).
+# networkd follows the carrier itself: it waits for link, keeps asking for a
+# lease until it gets one and reconfigures after a cable pull, so the ~3 s PHY
+# negotiation and slow switch ports do not need any workaround.
+[Match]
+Name=eth0
+
+[Network]
+DHCP=yes
+
+[DHCPv4]
+# The root is read-only and /etc/machine-id is regenerated on every boot, so the
+# default machine-id based DUID would change and the server would hand out a new
+# address each time. The MAC (read from u-boot env) is stable.
+ClientIdentifier=mac
+RouteMetric=100
+# Keep the hostname set in /etc/hostname.
+UseHostname=no
+
+[IPv6AcceptRA]
+RouteMetric=100

@@ -1,0 +1,171 @@
+#!/bin/bash
+# install-rootfs - install the running system onto a partition as a writable root.
+#
+#   install-rootfs [--fs ext4|f2fs] [--label LABEL] [--yes] PARTITION
+#
+#   PARTITION    target partition, e.g. /dev/sda2. It is FORMATTED: all data on
+#                it is lost. A whole disk (/dev/sda) is refused.
+#   --fs         filesystem to create: ext4 (default) or f2fs
+#   --label      filesystem label (default: cns3420root)
+#   --yes        do not ask for confirmation
+#
+# What it does:
+#   1. formats PARTITION with the chosen filesystem and label;
+#   2. copies the root filesystem image (the squashfs as built, not the tmpfs
+#      mounts on top of it) onto it;
+#   3. adapts the copy to a persistent writable root:
+#        - fstab: root by PARTUUID, /var/{log,cache,spool,tmp} and
+#          /var/lib/systemd become persistent (only /tmp stays in RAM);
+#        - persistent SSH host keys in /etc/ssh, generated once here and never
+#          regenerated at boot (the key of the running system is kept, so
+#          clients that already trust it see no change);
+#        - a persistent /etc/machine-id;
+#   4. prints the root= kernel argument for the new partition.
+#
+# The partition must be on a disk with a partition table (MBR or GPT), otherwise
+# it has no PARTUUID.
+set -euo pipefail
+
+FS=ext4
+LABEL=cns3420root
+YES=no
+DEV=""
+
+usage() { sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-1}"; }
+die() { echo "install-rootfs: error: $*" >&2; exit 1; }
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --fs)    FS=${2:-}; shift 2 ;;
+        --fs=*)  FS=${1#*=}; shift ;;
+        --label) LABEL=${2:-}; shift 2 ;;
+        --label=*) LABEL=${1#*=}; shift ;;
+        --yes|-y) YES=yes; shift ;;
+        -h|--help) usage 0 ;;
+        -*) die "unknown option: $1" ;;
+        *)  [ -z "$DEV" ] || die "only one partition may be given"; DEV=$1; shift ;;
+    esac
+done
+
+[ -n "$DEV" ] || usage
+[ "$(id -u)" = 0 ] || die "must run as root"
+case "$FS" in
+    ext4) [ "${#LABEL}" -le 16 ] || die "ext4 label is limited to 16 bytes: $LABEL" ;;
+    f2fs) [ "${#LABEL}" -le 64 ] || die "label too long: $LABEL" ;;
+    *)    die "--fs must be ext4 or f2fs, got: $FS" ;;
+esac
+[ -n "$LABEL" ] || die "empty --label"
+grep -qw "$FS" /proc/filesystems || die "the running kernel does not support $FS"
+
+# ------------------------------------------------------------ target checks
+[ -b "$DEV" ] || die "$DEV is not a block device"
+DEV=$(readlink -f "$DEV")
+name=$(basename "$DEV")
+[ -e "/sys/class/block/$name/partition" ] || \
+    die "$DEV is not a partition (give e.g. /dev/sda1, not /dev/sda)"
+disk=$(lsblk -ndo PKNAME "$DEV")
+[ -n "$disk" ] || die "cannot find the disk that holds $DEV"
+
+root_src=$(readlink -f "$(findmnt -no SOURCE /)")
+[ "$root_src" != "$DEV" ] || die "$DEV is the running root filesystem"
+if [ -n "$(lsblk -nro MOUNTPOINTS "$DEV" | tr -d '[:space:]')" ]; then
+    die "$DEV is mounted ($(lsblk -nro MOUNTPOINTS "$DEV" | tr '\n' ' ')). Unmount it first."
+fi
+if grep -q "^$DEV " /proc/swaps; then die "$DEV is an active swap"; fi
+
+# work area in /run: the running root is read-only, nothing can be created on it
+work=/run/install-rootfs
+src=$work/src
+dst=$work/dst
+cleanup() {
+    mountpoint -q "$dst" && umount "$dst" || true
+    mountpoint -q "$src" && umount "$src" || true
+    rmdir "$dst" "$src" "$work" 2>/dev/null || true
+}
+trap cleanup EXIT
+mkdir -p "$src" "$dst"
+
+# Plain (non-recursive) bind mount: shows the root image itself, without the
+# tmpfs mounts on /tmp, /var/log, /var/lib/systemd, ... and without /proc, /sys.
+mount --bind / "$src"
+
+need=$(du -sxb "$src" | cut -f1)
+have=$(blockdev --getsize64 "$DEV")
+[ "$have" -gt $((need + need / 4)) ] || \
+    die "$DEV is too small: $((have >> 20)) MiB, system needs about $((need >> 20)) MiB + 25%"
+
+echo "=================================================================="
+echo " target      : $DEV  ($((have >> 20)) MiB)"
+echo " disk        : /dev/$disk  $(lsblk -ndo MODEL,TRAN "/dev/$disk" | xargs)"
+echo " current fs  : $(lsblk -ndo FSTYPE,LABEL "$DEV" | xargs || true)"
+echo " new fs      : $FS, label $LABEL"
+echo " system size : $((need >> 20)) MiB"
+echo "=================================================================="
+echo " ALL DATA ON $DEV WILL BE DESTROYED."
+if [ "$YES" != yes ]; then
+    read -r -p " Type 'yes' to continue: " answer
+    [ "$answer" = yes ] || die "aborted"
+fi
+
+# ------------------------------------------------------------------- format
+echo "==> creating $FS on $DEV"
+wipefs -q -a "$DEV"
+case "$FS" in
+    ext4) mkfs.ext4 -q -F -L "$LABEL" -m 1 "$DEV"
+          mopts=defaults,noatime,errors=remount-ro; pass=1 ;;
+    f2fs) mkfs.f2fs -q -f -l "$LABEL" "$DEV"
+          mopts=defaults,noatime; pass=0 ;;
+esac
+udevadm settle 2>/dev/null || true
+partuuid=$(blkid -p -s PART_ENTRY_UUID -o value "$DEV" 2>/dev/null || true)
+[ -n "$partuuid" ] || partuuid=$(lsblk -ndo PARTUUID "$DEV")
+[ -n "$partuuid" ] || die "$DEV has no PARTUUID (is the disk partitioned with MBR or GPT?)"
+
+mount -t "$FS" -o noatime "$DEV" "$dst"
+
+# --------------------------------------------------------------------- copy
+echo "==> copying the system (this takes a few minutes)"
+rsync -aHAX --numeric-ids --stats "$src"/ "$dst"/
+
+# ------------------------------------------------------------------- adapt
+echo "==> configuring the copy as a persistent root"
+
+cat > "$dst/etc/fstab" <<EOF
+# <fs>                 <mountpoint>  <type>  <options>                       <dump> <pass>
+PARTUUID=$partuuid  /             $FS    $mopts   0      $pass
+tmpfs                  /tmp          tmpfs   defaults,nosuid,nodev           0      0
+EOF
+
+# SSH: persistent host keys in /etc/ssh instead of a fresh key in /run on every
+# boot. Keep the key the running system uses so known_hosts stays valid.
+rm -f "$dst/etc/ssh/sshd_config.d/10-hostkeys.conf" \
+      "$dst/etc/systemd/system/ssh.service.wants/ssh-hostkeys.service" \
+      "$dst/etc/systemd/system/ssh-hostkeys.service"
+rm -f "$dst"/etc/ssh/ssh_host_*
+if [ -f /run/sshd-hostkeys/ssh_host_ed25519_key ]; then
+    cp -p /run/sshd-hostkeys/ssh_host_ed25519_key     "$dst/etc/ssh/"
+    cp -p /run/sshd-hostkeys/ssh_host_ed25519_key.pub "$dst/etc/ssh/"
+fi
+ssh-keygen -A -f "$dst"          # creates only the missing key types
+chmod 600 "$dst"/etc/ssh/ssh_host_*_key
+chmod 644 "$dst"/etc/ssh/ssh_host_*_key.pub
+
+# machine-id: the image ships an empty one (regenerated on every boot). Write a
+# real one now; an empty file on a writable root would make systemd treat the
+# next boot as "first boot" and re-apply unit presets.
+rm -f "$dst/etc/machine-id"
+systemd-machine-id-setup --root="$dst" >/dev/null
+
+sync
+umount "$dst"
+umount "$src"
+
+echo
+echo "==> done: $DEV ($FS, label $LABEL, PARTUUID $partuuid)"
+echo
+echo "Kernel arguments for the new root:"
+echo
+echo "    root=PARTUUID=$partuuid rootfstype=$FS rootwait ro"
+echo
+echo "('ro' lets systemd check the filesystem first and then remount it"
+echo " read-write from /etc/fstab.)"

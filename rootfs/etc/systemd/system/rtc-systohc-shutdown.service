@@ -1,0 +1,14 @@
+# Saves the time to the RTC on shutdown/reboot, so the next boot (hctosys) starts
+# from a time that is at most the RTC drift away, even without network.
+[Unit]
+Description=Save NTP-synchronized system time to the RTC at shutdown
+After=systemd-timesyncd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/bin/sh -c 'test -e /run/systemd/timesync/synchronized && exec /usr/sbin/hwclock --systohc --utc || true'
+
+[Install]
+WantedBy=multi-user.target

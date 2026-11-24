@@ -1,0 +1,15 @@
+# Write the system time to the hardware RTC, but only once systemd-timesyncd has
+# synchronized the clock (it creates /run/systemd/timesync/synchronized).
+#
+# Needed because nothing else does it: the kernel is built with
+# CONFIG_RTC_SYSTOHC=n (its 11-minute RTC update leaked a wakeup source and broke
+# suspend, see tech.md section 13), and systemd-timesyncd never writes the RTC.
+# Run periodically by rtc-systohc.timer and at shutdown by
+# rtc-systohc-shutdown.service.
+[Unit]
+Description=Save NTP-synchronized system time to the RTC
+ConditionPathExists=/run/systemd/timesync/synchronized
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/hwclock --systohc --utc

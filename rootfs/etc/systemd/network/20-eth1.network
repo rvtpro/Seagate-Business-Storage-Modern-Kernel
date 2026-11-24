@@ -1,0 +1,21 @@
+# Second port. Configured but NOT brought up at boot (ActivationPolicy=manual).
+#   networkctl up eth1      - bring it up with this config (DHCP, metric 200)
+#   networkctl down eth1    - take it down again
+# For it to come up at boot, delete the ActivationPolicy line.
+[Match]
+Name=eth1
+
+[Link]
+ActivationPolicy=manual
+RequiredForOnline=no
+
+[Network]
+DHCP=yes
+
+[DHCPv4]
+ClientIdentifier=mac
+RouteMetric=200
+UseHostname=no
+
+[IPv6AcceptRA]
+RouteMetric=200
