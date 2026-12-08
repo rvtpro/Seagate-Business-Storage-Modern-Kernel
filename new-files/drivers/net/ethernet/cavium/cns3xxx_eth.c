@@ -50,10 +50,10 @@
 #define RX_BUFFER_ALIGN 64
 #define RX_BUFFER_ALIGN_MASK (~(RX_BUFFER_ALIGN - 1))
 
-#define SKB_HEAD_ALIGN (((PAGE_SIZE - NET_SKB_PAD) % RX_BUFFER_ALIGN) + NET_SKB_PAD + NET_IP_ALIGN)
+#define CNS3XXX_RX_HEADROOM (((PAGE_SIZE - NET_SKB_PAD) % RX_BUFFER_ALIGN) + NET_SKB_PAD + NET_IP_ALIGN)
 #define RX_SEGMENT_ALLOC_SIZE 2048
 #define RX_SEGMENT_BUFSIZE (SKB_WITH_OVERHEAD(RX_SEGMENT_ALLOC_SIZE))
-#define RX_SEGMENT_MRU (((RX_SEGMENT_BUFSIZE - SKB_HEAD_ALIGN) & RX_BUFFER_ALIGN_MASK) - NET_IP_ALIGN)
+#define RX_SEGMENT_MRU (((RX_SEGMENT_BUFSIZE - CNS3XXX_RX_HEADROOM) & RX_BUFFER_ALIGN_MASK) - NET_IP_ALIGN)
 #define MAX_MTU	9500
 
 #define NAPI_WEIGHT 64
@@ -712,7 +712,7 @@ static void cns3xxx_alloc_rx_buf(struct sw *sw, int received)
 		if (!buf)
 			break;
 
-		phys = dma_map_single(sw->dev, buf + SKB_HEAD_ALIGN,
+		phys = dma_map_single(sw->dev, buf + CNS3XXX_RX_HEADROOM,
 				      RX_SEGMENT_MRU, DMA_FROM_DEVICE);
 		if (dma_mapping_error(sw->dev, phys)) {
 			skb_free_frag(buf);
@@ -825,7 +825,7 @@ static int eth_poll(struct napi_struct *napi, int budget)
 #endif	
 	while (desc->cown && alloc_count + received < RX_DESCS - 1) {
 		struct sk_buff *skb;
-		int reserve = SKB_HEAD_ALIGN;
+		int reserve = CNS3XXX_RX_HEADROOM;
 
 		if (received >= budget)
 			break;
@@ -1217,7 +1217,7 @@ static int init_rings(struct sw *sw)
 		desc->fsd = 1;
 		desc->lsd = 1;
 
-		desc->sdp = dma_map_single(sw->dev, buf + SKB_HEAD_ALIGN,
+		desc->sdp = dma_map_single(sw->dev, buf + CNS3XXX_RX_HEADROOM,
 					   RX_SEGMENT_MRU, DMA_FROM_DEVICE);
 
 		if (dma_mapping_error(sw->dev, desc->sdp))

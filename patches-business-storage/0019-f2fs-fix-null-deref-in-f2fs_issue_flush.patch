@@ -1,0 +1,56 @@
+f2fs: fix to avoid NULL pointer dereference in f2fs_issue_flush()
+[ Upstream commit b3d83066cbebc76dbac8a5fca931f64b4c6fff34 ]
+With below two cases, it will cause NULL pointer dereference when
+accessing SM_I(sbi)->fcc_info in f2fs_issue_flush().
+a) If kthread_run() fails in f2fs_create_flush_cmd_control(), it will
+release SM_I(sbi)->fcc_info,
+- mount -o noflush_merge /dev/vda /mnt/f2fs
+- mount -o remount,flush_merge /dev/vda /mnt/f2fs  -- kthread_run() fails
+- dd if=/dev/zero of=/mnt/f2fs/file bs=4k count=1 conv=fsync
+b) we will never allocate memory for SM_I(sbi)->fcc_info w/ below
+testcase,
+- mount -o ro /dev/vda /mnt/f2fs
+- mount -o rw,remount /dev/vda /mnt/f2fs
+- dd if=/dev/zero of=/mnt/f2fs/file bs=4k count=1 conv=fsync
+In order to fix this issue, let change as below:
+- fix error path handling in f2fs_create_flush_cmd_control().
+- allocate SM_I(sbi)->fcc_info even if readonly is on.
+Signed-off-by: Chao Yu <chao@kernel.org>
+Signed-off-by: Jaegeuk Kim <jaegeuk@kernel.org>
+[ Backport to 6.1.194: f2fs_create_flush_cmd_control() already uses the
+  function-level "err" here, so the error-path hunk is adapted to that. ]
+
+Needed on 6.1.y since 67bbc929bb05 ("f2fs: fix to set flush_merge opt and show
+noflush_merge") stopped setting FLUSH_MERGE by default on read-only mounts: a
+root fs mounted "ro" and remounted "rw" (systemd) has no fcc_info, and the first
+fsync() oopses in f2fs_issue_flush() (NULL deref at offsetof(queued_flush) ==
+0x14; logs/srn02d-debian-6.1.194-1.log). This replaces our earlier local
+workaround 0019 (allocate fcc_info in f2fs_remount()). Verified on the 2-Bay
+with this backport (ro root remounted rw, no Oops).
+--- a/fs/f2fs/segment.c
++++ b/fs/f2fs/segment.c
+@@ -672,8 +672,7 @@
+ 				"f2fs_flush-%u:%u", MAJOR(dev), MINOR(dev));
+ 	if (IS_ERR(fcc->f2fs_issue_flush)) {
+ 		err = PTR_ERR(fcc->f2fs_issue_flush);
+-		kfree(fcc);
+-		SM_I(sbi)->fcc_info = NULL;
++		fcc->f2fs_issue_flush = NULL;
+ 		return err;
+ 	}
+ 
+@@ -5067,11 +5066,9 @@
+ 
+ 	init_f2fs_rwsem(&sm_info->curseg_lock);
+ 
+-	if (!f2fs_readonly(sbi->sb)) {
+-		err = f2fs_create_flush_cmd_control(sbi);
+-		if (err)
+-			return err;
+-	}
++	err = f2fs_create_flush_cmd_control(sbi);
++	if (err)
++		return err;
+ 
+ 	err = create_discard_cmd_control(sbi);
+ 	if (err)

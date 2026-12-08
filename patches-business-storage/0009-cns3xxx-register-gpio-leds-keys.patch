@@ -50,7 +50,6 @@ are therefore no longer in cns3420_pdevs[].
 Guarded by CONFIG_LEDS_GPIO / CONFIG_KEYBOARD_GPIO; with both off the Seagate
 Central build is unaffected (stock cns3xxx_leds device is kept in that case).
 
-diff -ur a/arch/arm/mach-cns3xxx/Makefile b/arch/arm/mach-cns3xxx/Makefile
 --- a/arch/arm/mach-cns3xxx/Makefile
 +++ b/arch/arm/mach-cns3xxx/Makefile
 @@ -6,6 +6,11 @@
@@ -66,7 +65,6 @@ diff -ur a/arch/arm/mach-cns3xxx/Makefile b/arch/arm/mach-cns3xxx/Makefile
 +# cns3xxx-$(CONFIG_MACH_SEAGATE_CENTRAL)	+= seagate_button.o
  cns3xxx-$(CONFIG_SMP)              	+= platsmp.o headsmp.o cns3xxx_fiq.o
  cns3xxx-$(CONFIG_HOTPLUG_CPU)         	+= hotplug.o
-diff -ur a/arch/arm/mach-cns3xxx/seagate.c b/arch/arm/mach-cns3xxx/seagate.c
 --- a/arch/arm/mach-cns3xxx/seagate.c
 +++ b/arch/arm/mach-cns3xxx/seagate.c
 @@ -32,6 +32,9 @@
@@ -213,7 +211,7 @@ diff -ur a/arch/arm/mach-cns3xxx/seagate.c b/arch/arm/mach-cns3xxx/seagate.c
  static const char *whitney_model_name(enum whitney_model m)
  {
  	switch (m) {
-@@ -599,6 +729,45 @@
+@@ -632,6 +762,45 @@
  }
  EXPORT_SYMBOL_GPL(whitney_detect_model);
  
@@ -259,7 +257,7 @@ diff -ur a/arch/arm/mach-cns3xxx/seagate.c b/arch/arm/mach-cns3xxx/seagate.c
  #ifdef CONFIG_DEBUG_FS
  
  struct dentry *cns3xxx_debugfs_dir;
-@@ -881,7 +1050,14 @@
+@@ -914,7 +1083,14 @@
  static struct platform_device *cns3420_pdevs[] __initdata = {
          &cns3xxx_rtc_device,        
          &cns3xxx_gpio_device,

@@ -47,7 +47,6 @@ time, so it is available regardless of MTD state. Only an authoritative probe
 (cmdline, or a successful env read) is cached; a fallback returned because MTD
 was not yet up is not cached, so a later call retries.
 
-diff -ur a/arch/arm/mach-cns3xxx/seagate.c b/arch/arm/mach-cns3xxx/seagate.c
 --- a/arch/arm/mach-cns3xxx/seagate.c
 +++ b/arch/arm/mach-cns3xxx/seagate.c
 @@ -24,6 +24,8 @@

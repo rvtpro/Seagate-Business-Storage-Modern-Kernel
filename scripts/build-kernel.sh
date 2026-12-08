@@ -26,7 +26,7 @@
 # dependencies installed, so there is nothing to apt-install and no proxy/TLS
 # plumbing to worry about.
 #
-# Output (<ver> = 6.1.69-whitney, <date> = build date YYMMDD, e.g. 260115):
+# Output (<ver> = 6.1.194-whitney, <date> = build date YYMMDD, e.g. 260115):
 #         out/uImage-<ver>-<date>
 #         out/modules-<ver>-<date>.tar.gz
 #         out/linux-modules-<ver>_<date>_armel.deb
@@ -55,14 +55,18 @@ case "$BUILD_DATE" in [0-9][0-9][0-9][0-9][0-9][0-9]) ;; *) echo "BUILD_DATE mus
 # after new-files are copied in. Numbered from 0002 so they sort after 0001-SC.
 BSPATCHES="$ROOT/patches-business-storage"
 # The upstream base patch and the config files, all shipped in the fork root.
-SCBASE_PATCH="$ROOT/0001-SC-linux-6.1.28.patch"
+# 0001-SC-linux-6.1.194.patch is the upstream 0001-SC-linux-6.1.28.patch re-based
+# onto vanilla 6.1.194 (exact context, no fuzz/offset; its 64K-only mm/memory.c
+# hunk is dropped because the loop it touched was rewritten upstream). The
+# original 6.1.28 patch stays in the repo untouched for reference.
+SCBASE_PATCH="$ROOT/0001-SC-linux-6.1.194.patch"
 
-KVER="${KVER:-6.1.69}"
+KVER="${KVER:-6.1.194}"
 JOBS="${JOBS:-$(nproc)}"
 PAGES="${PAGES:-4K}"          # 4K or 64K
 CROSS="${CROSS_COMPILE:-arm-linux-gnueabi-}"
 # Kernel local version suffix: this is "whitney" (the board codename), giving a
-# release string like 6.1.69-whitney and matching artifact names. Overrides the
+# release string like 6.1.194-whitney and matching artifact names. Overrides the
 # upstream config's "-sc" (set below via set_opt, upstream files untouched).
 LOCALVERSION="${LOCALVERSION:--whitney}"
 
@@ -76,7 +80,7 @@ mkdir -p "$WORK" "$OUT"
 # --- helper: list the in-tree files a patch touches -------------------------
 # Handles both header styles present in our patches:
 #   "+++ b/path"                                   (git-style, 0001..0005)
-#   "diff -ru linux-6.1.69/path linux-6.1.69-new/path"  (0007 tommy)
+#   "diff -ru linux-6.1.194/path linux-6.1.194-new/path"  (0007 tommy)
 # Emits tree-relative paths with the leading component (a/, b/, linux-*/) stripped.
 patch_targets() {
     awk '
@@ -164,7 +168,7 @@ if [ ! -d "$SRC" ]; then
     # tarball extracts to linux-$KVER, which is exactly $SRC now - no rename.
 
     echo "=== applying $(basename "$SCBASE_PATCH")"
-    patch -d "$SRC" -p1 < "$SCBASE_PATCH"
+    patch -d "$SRC" -p1 --fuzz=0 --no-backup-if-mismatch < "$SCBASE_PATCH"
     if find "$SRC" -name '*.rej' | grep -q .; then
         echo "PATCH REJECTS PRESENT:"; find "$SRC" -name '*.rej'; exit 1
     fi
@@ -245,15 +249,14 @@ echo "  restored $restored file(s) from pristine"
 # Ethernet (0007) is always enabled; CONFIG_CNS3XXX_SECOND_ETH=y is set below and
 # the 1-Bay demotes to one port at runtime.
 #
-# --fuzz=3 is required: the big 0008 "tommy" patch was generated against a tree
-# that already carried 0004, and its last pcie.c hunk (the "no link, do not
-# enumerate" guard) has trailing context that drifts by a few lines once 0003 is
-# applied. The change location is still unambiguous, so patch places it correctly
-# with fuzz. A genuine mismatch still produces a .rej, which we catch below.
+# Patches are generated against the exact 6.1.194 tree (0001-SC-linux-6.1.194
+# plus new-files plus all earlier patches), so they apply with --fuzz=0 and no
+# offsets. Any mismatch (e.g. after bumping KVER) fails here and must be fixed
+# by re-basing the patch, not by loosening the fuzz.
 shopt -s nullglob
 for p in "$BSPATCHES"/*.patch; do
     echo "=== applying $(basename "$p")"
-    patch -d "$SRC" -p1 --forward --batch --fuzz=3 < "$p" || {
+    patch -d "$SRC" -p1 --forward --batch --fuzz=0 --no-backup-if-mismatch < "$p" || {
         echo "PATCH FAILED: $p"; exit 1; }
 done
 shopt -u nullglob

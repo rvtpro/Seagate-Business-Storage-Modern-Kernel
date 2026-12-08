@@ -24,9 +24,8 @@ cns3xxx_eth.c:
     PHY auto-polling.
 
 Use: ethtool -s eth0 wol g; poweroff; send a magic packet to the MAC.
-diff -ruN a/drivers/net/ethernet/cavium/cns3xxx_eth.c b/drivers/net/ethernet/cavium/cns3xxx_eth.c
---- a/drivers/net/ethernet/cavium/cns3xxx_eth.c	2026-11-29 20:09:47.535385944 +0200
-+++ b/drivers/net/ethernet/cavium/cns3xxx_eth.c	2026-12-03 01:14:20.503512180 +0200
+--- a/drivers/net/ethernet/cavium/cns3xxx_eth.c
++++ b/drivers/net/ethernet/cavium/cns3xxx_eth.c
 @@ -21,6 +21,7 @@
  #include <linux/phy.h>
  #include <linux/platform_device.h>
@@ -194,9 +193,8 @@ diff -ruN a/drivers/net/ethernet/cavium/cns3xxx_eth.c b/drivers/net/ethernet/cav
  };
  
  static int __init eth_init_module(void)
-diff -ruN a/drivers/net/phy/realtek.c b/drivers/net/phy/realtek.c
---- a/drivers/net/phy/realtek.c	2026-11-29 20:09:47.532992464 +0200
-+++ b/drivers/net/phy/realtek.c	2026-12-03 01:14:20.505656496 +0200
+--- a/drivers/net/phy/realtek.c
++++ b/drivers/net/phy/realtek.c
 @@ -8,6 +8,8 @@
   * Copyright (c) 2004 Freescale Semiconductor, Inc.
   */
@@ -333,7 +331,7 @@ diff -ruN a/drivers/net/phy/realtek.c b/drivers/net/phy/realtek.c
  static int rtl8211f_config_intr(struct phy_device *phydev)
  {
  	u16 val;
-@@ -915,6 +1037,8 @@
+@@ -917,6 +1039,8 @@
  		.config_init	= &rtl8211e_config_init,
  		.config_intr	= &rtl8211e_config_intr,
  		.handle_interrupt = rtl821x_handle_interrupt,

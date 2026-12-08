@@ -1,6 +1,5 @@
-diff -ru a/arch/arm/include/asm/glue-cache.h b/arch/arm/include/asm/glue-cache.h
---- a/arch/arm/include/asm/glue-cache.h	2023-12-20 18:00:29.000000000 +0200
-+++ b/arch/arm/include/asm/glue-cache.h	2026-10-01 01:19:56.662506006 +0300
+--- a/arch/arm/include/asm/glue-cache.h
++++ b/arch/arm/include/asm/glue-cache.h
 @@ -153,9 +153,15 @@
  #define __cpuc_flush_user_range		__glue(_CACHE,_flush_user_cache_range)
  #define __cpuc_coherent_kern_range	__glue(_CACHE,_coherent_kern_range)
@@ -19,9 +18,54 @@ diff -ru a/arch/arm/include/asm/glue-cache.h b/arch/arm/include/asm/glue-cache.h
  #endif
  
  #endif
-diff -ru a/arch/arm/mach-cns3xxx/cns3420vb.c b/arch/arm/mach-cns3xxx/cns3420vb.c
---- a/arch/arm/mach-cns3xxx/cns3420vb.c	2023-12-20 18:00:29.000000000 +0200
-+++ b/arch/arm/mach-cns3xxx/cns3420vb.c	2026-10-01 01:19:56.668603646 +0300
+--- a/arch/arm/include/asm/smp_twd.h
++++ b/arch/arm/include/asm/smp_twd.h
+@@ -19,4 +19,20 @@
+ #define TWD_TIMER_CONTROL_PERIODIC	(1 << 1)
+ #define TWD_TIMER_CONTROL_IT_ENABLE	(1 << 2)
+ 
++#include <linux/ioport.h>
++
++struct twd_local_timer {
++	struct resource	res[2];
++};
++
++#define DEFINE_TWD_LOCAL_TIMER(name,base,irq)	\
++struct twd_local_timer name __initdata = {	\
++	.res	= {				\
++		DEFINE_RES_MEM(base, 0x10),	\
++		DEFINE_RES_IRQ(irq),		\
++	},					\
++};
++
++int twd_local_timer_register(struct twd_local_timer *);
++
+ #endif
+--- a/arch/arm/kernel/smp_twd.c
++++ b/arch/arm/kernel/smp_twd.c
+@@ -313,6 +313,20 @@
+ 	return err;
+ }
+ 
++int __init twd_local_timer_register(struct twd_local_timer *tlt)
++{
++	if (twd_base || twd_evt)
++		return -EBUSY;
++
++	twd_ppi	= tlt->res[1].start;
++
++	twd_base = ioremap(tlt->res[0].start, resource_size(&tlt->res[0]));
++	if (!twd_base)
++		return -ENOMEM;
++
++	return twd_local_timer_common_register(NULL);
++}
++
+ static int __init twd_local_timer_of_register(struct device_node *np)
+ {
+ 	int err;
+--- a/arch/arm/mach-cns3xxx/cns3420vb.c
++++ b/arch/arm/mach-cns3xxx/cns3420vb.c
 @@ -13,6 +13,8 @@
  #include <linux/init.h>
  #include <linux/kernel.h>
@@ -302,10 +346,8 @@ diff -ru a/arch/arm/mach-cns3xxx/cns3420vb.c b/arch/arm/mach-cns3xxx/cns3420vb.c
  	.atag_offset	= 0x100,
  	.map_io		= cns3420_map_io,
  	.init_irq	= cns3xxx_init_irq,
-Только в b/arch/arm/mach-cns3xxx: cns3420vb.c.orig
-diff -ru a/arch/arm/mach-cns3xxx/core.c b/arch/arm/mach-cns3xxx/core.c
---- a/arch/arm/mach-cns3xxx/core.c	2026-10-01 01:14:17.169380042 +0300
-+++ b/arch/arm/mach-cns3xxx/core.c	2026-10-01 01:19:56.673506091 +0300
+--- a/arch/arm/mach-cns3xxx/core.c
++++ b/arch/arm/mach-cns3xxx/core.c
 @@ -8,10 +8,12 @@
  #include <linux/init.h>
  #include <linux/interrupt.h>
@@ -529,7 +571,7 @@ diff -ru a/arch/arm/mach-cns3xxx/core.c b/arch/arm/mach-cns3xxx/core.c
  
  #endif /* CONFIG_CACHE_L2X0 */
  
-@@ -320,7 +398,7 @@ static void __init cns3xxx_init(void)
+@@ -320,7 +398,7 @@
  {
  	struct device_node *dn;
  
@@ -538,9 +580,8 @@ diff -ru a/arch/arm/mach-cns3xxx/core.c b/arch/arm/mach-cns3xxx/core.c
  
  	dn = of_find_compatible_node(NULL, NULL, "cavium,cns3420-ahci");
  	if (of_device_is_available(dn)) {
-diff -ru a/arch/arm/mach-cns3xxx/core.h b/arch/arm/mach-cns3xxx/core.h
---- a/arch/arm/mach-cns3xxx/core.h	2023-12-20 18:00:29.000000000 +0200
-+++ b/arch/arm/mach-cns3xxx/core.h	2026-10-01 01:19:56.676506114 +0300
+--- a/arch/arm/mach-cns3xxx/core.h
++++ b/arch/arm/mach-cns3xxx/core.h
 @@ -10,18 +10,15 @@
  
  #include <linux/reboot.h>
@@ -563,9 +604,8 @@ diff -ru a/arch/arm/mach-cns3xxx/core.h b/arch/arm/mach-cns3xxx/core.h
  #endif
  
  void __init cns3xxx_map_io(void);
-diff -ru a/arch/arm/mach-cns3xxx/devices.c b/arch/arm/mach-cns3xxx/devices.c
---- a/arch/arm/mach-cns3xxx/devices.c	2026-10-01 01:14:17.169736702 +0300
-+++ b/arch/arm/mach-cns3xxx/devices.c	2026-10-01 01:19:56.678506129 +0300
+--- a/arch/arm/mach-cns3xxx/devices.c
++++ b/arch/arm/mach-cns3xxx/devices.c
 @@ -14,6 +14,7 @@
  #include <linux/dma-mapping.h>
  #include <linux/platform_device.h>
@@ -587,9 +627,8 @@ diff -ru a/arch/arm/mach-cns3xxx/devices.c b/arch/arm/mach-cns3xxx/devices.c
  	__raw_writel(gpioa_pins, gpioa);
  
  	cns3xxx_pwr_clk_en(CNS3XXX_PWR_CLK_EN(SDIO));
-diff -ru a/arch/arm/mach-cns3xxx/pcie.c b/arch/arm/mach-cns3xxx/pcie.c
---- a/arch/arm/mach-cns3xxx/pcie.c	2023-12-20 18:00:29.000000000 +0200
-+++ b/arch/arm/mach-cns3xxx/pcie.c	2026-10-05 21:00:00.000000000 +0300
+--- a/arch/arm/mach-cns3xxx/pcie.c
++++ b/arch/arm/mach-cns3xxx/pcie.c
 @@ -11,20 +11,32 @@
  #include <linux/init.h>
  #include <linux/kernel.h>
@@ -900,9 +939,8 @@ diff -ru a/arch/arm/mach-cns3xxx/pcie.c b/arch/arm/mach-cns3xxx/pcie.c
  		cns3xxx_pcie_hw_init(&cns3xxx_pcie[i]);
  		private_data = &cns3xxx_pcie[i];
  		pci_common_init(&hw_pci);
-diff -ru a/arch/arm/mach-cns3xxx/pm.c b/arch/arm/mach-cns3xxx/pm.c
---- a/arch/arm/mach-cns3xxx/pm.c	2026-10-01 01:14:17.170635761 +0300
-+++ b/arch/arm/mach-cns3xxx/pm.c	2026-10-01 01:19:56.682726978 +0300
+--- a/arch/arm/mach-cns3xxx/pm.c
++++ b/arch/arm/mach-cns3xxx/pm.c
 @@ -80,17 +80,24 @@
  
  static void cns3xxx_pwr_soft_rst_force(unsigned int block)
@@ -941,134 +979,9 @@ diff -ru a/arch/arm/mach-cns3xxx/pm.c b/arch/arm/mach-cns3xxx/pm.c
  	if (soft_reset & block) {
  		/* SPI/I2C/GPIO use the same block, reset once. */
  		return;
-diff -ru a/arch/arm/mm/Kconfig b/arch/arm/mm/Kconfig
---- a/arch/arm/mm/Kconfig	2026-10-01 01:14:17.172503056 +0300
-+++ b/arch/arm/mm/Kconfig	2026-10-01 01:19:56.683506167 +0300
-@@ -939,7 +939,7 @@
- 
- config DMA_CACHE_RWFO
- 	bool "Enable read/write for ownership DMA cache maintenance"
--	depends on CPU_V6K && SMP
-+	depends on CPU_V6K && SMP && !ARCH_CNS3XXX
- 	default y
- 	help
- 	  The Snoop Control Unit on ARM11MPCore does not detect the
-Только в b/drivers/i2c/busses: Makefile.orig
-diff -ru a/drivers/mmc/host/sdhci-cns3xxx.c b/drivers/mmc/host/sdhci-cns3xxx.c
---- a/drivers/mmc/host/sdhci-cns3xxx.c	2023-12-20 18:00:29.000000000 +0200
-+++ b/drivers/mmc/host/sdhci-cns3xxx.c	2026-10-01 01:19:56.688506206 +0300
-@@ -85,9 +85,9 @@
- 	.ops = &sdhci_cns3xxx_ops,
- 	.quirks = SDHCI_QUIRK_BROKEN_DMA |
- 		  SDHCI_QUIRK_DATA_TIMEOUT_USES_SDCLK |
--		  SDHCI_QUIRK_INVERTED_WRITE_PROTECT |
- 		  SDHCI_QUIRK_CAP_CLOCK_BASE_BROKEN |
--		  SDHCI_QUIRK_BROKEN_TIMEOUT_VAL,
-+		  SDHCI_QUIRK_BROKEN_TIMEOUT_VAL |
-+		  SDHCI_QUIRK_BROKEN_CARD_DETECTION,
- };
- 
- static int sdhci_cns3xxx_probe(struct platform_device *pdev)
-diff -ru a/drivers/net/ethernet/cavium/Makefile b/drivers/net/ethernet/cavium/Makefile
---- a/drivers/net/ethernet/cavium/Makefile	2026-10-01 01:14:17.176774955 +0300
-+++ b/drivers/net/ethernet/cavium/Makefile	2026-10-01 01:19:56.689506214 +0300
-@@ -4,6 +4,4 @@
- #
- obj-$(CONFIG_CNS3XXX_ETH) += cns3xxx_eth.o
- obj-$(CONFIG_NET_VENDOR_CAVIUM) += common/
--obj-$(CONFIG_NET_VENDOR_CAVIUM) += thunder/
--obj-$(CONFIG_NET_VENDOR_CAVIUM) += liquidio/
- obj-$(CONFIG_NET_VENDOR_CAVIUM) += octeon/
-diff -ru a/drivers/pci/probe.c b/drivers/pci/probe.c
---- a/drivers/pci/probe.c	2023-12-20 18:00:29.000000000 +0200
-+++ b/drivers/pci/probe.c	2026-10-01 01:19:56.692891815 +0300
-@@ -2764,7 +2764,8 @@
- 	 * In the "safe" case, do not configure the MRRS.  There appear to be
- 	 * issues with setting MRRS to 0 on a number of devices.
- 	 */
--	if (pcie_bus_config != PCIE_BUS_PERFORMANCE)
-+	if (pcie_bus_config != PCIE_BUS_PERFORMANCE &&
-+	    pcie_bus_config != PCIE_BUS_PEER2PEER)
- 		return;
- 
- 	/*
-diff -ru a/drivers/spi/spi.c b/drivers/spi/spi.c
---- a/drivers/spi/spi.c	2023-12-20 18:00:29.000000000 +0200
-+++ b/drivers/spi/spi.c	2026-10-01 01:19:56.694506252 +0300
-@@ -1497,6 +1497,9 @@
- 	list_for_each_entry(xfer, &msg->transfers, transfer_list) {
- 		trace_spi_transfer_start(msg, xfer);
- 
-+		xfer->last_in_message_list =
-+			list_is_last(&xfer->transfer_list, &msg->transfers);
-+
- 		spi_statistics_add_transfer_stats(statm, xfer, ctlr);
- 		spi_statistics_add_transfer_stats(stats, xfer, ctlr);
- 
-diff -ru a/include/linux/spi/spi.h b/include/linux/spi/spi.h
---- a/include/linux/spi/spi.h	2023-12-20 18:00:29.000000000 +0200
-+++ b/include/linux/spi/spi.h	2026-10-01 01:19:56.699016301 +0300
-@@ -988,6 +988,10 @@
- 
- 	struct list_head transfer_list;
- 
-+#ifdef CONFIG_ARCH_CNS3XXX
-+	unsigned	last_in_message_list;
-+#endif
-+
- #define SPI_TRANS_FAIL_NO_START	BIT(0)
- 	u16		error;
- };
---- a/arch/arm/include/asm/smp_twd.h	2023-12-20 18:00:29.000000000 +0200
-+++ b/arch/arm/include/asm/smp_twd.h	2026-10-01 01:33:47.605554175 +0300
-@@ -19,4 +19,20 @@
- #define TWD_TIMER_CONTROL_PERIODIC	(1 << 1)
- #define TWD_TIMER_CONTROL_IT_ENABLE	(1 << 2)
- 
-+#include <linux/ioport.h>
-+
-+struct twd_local_timer {
-+	struct resource	res[2];
-+};
-+
-+#define DEFINE_TWD_LOCAL_TIMER(name,base,irq)	\
-+struct twd_local_timer name __initdata = {	\
-+	.res	= {				\
-+		DEFINE_RES_MEM(base, 0x10),	\
-+		DEFINE_RES_IRQ(irq),		\
-+	},					\
-+};
-+
-+int twd_local_timer_register(struct twd_local_timer *);
-+
- #endif
---- a/arch/arm/kernel/smp_twd.c	2023-12-20 18:00:29.000000000 +0200
-+++ b/arch/arm/kernel/smp_twd.c	2026-10-01 01:46:24.067547222 +0300
-@@ -313,6 +313,20 @@
- 	return err;
- }
- 
-+int __init twd_local_timer_register(struct twd_local_timer *tlt)
-+{
-+	if (twd_base || twd_evt)
-+		return -EBUSY;
-+
-+	twd_ppi	= tlt->res[1].start;
-+
-+	twd_base = ioremap(tlt->res[0].start, resource_size(&tlt->res[0]));
-+	if (!twd_base)
-+		return -ENOMEM;
-+
-+	return twd_local_timer_common_register(NULL);
-+}
-+
- static int __init twd_local_timer_of_register(struct device_node *np)
- {
- 	int err;
-diff -ru a/arch/arm/mach-cns3xxx/seagate.c b/arch/arm/mach-cns3xxx/seagate.c
---- a/arch/arm/mach-cns3xxx/seagate.c	2026-10-01 01:19:56.000000000 +0300
-+++ b/arch/arm/mach-cns3xxx/seagate.c	2026-10-01 19:00:37.000000000 +0300
-@@ -724,7 +724,12 @@
+--- a/arch/arm/mach-cns3xxx/seagate.c
++++ b/arch/arm/mach-cns3xxx/seagate.c
+@@ -927,7 +927,12 @@
  
  static void __init cns3420_init(void)
  {
@@ -1082,9 +995,19 @@ diff -ru a/arch/arm/mach-cns3xxx/seagate.c b/arch/arm/mach-cns3xxx/seagate.c
  
  	printk(KERN_INFO "CNS3420 Kernel specific features enabled: "
  #ifdef CONFIG_ARM_64KB_MMU_PAGE_SIZE_SUPPORT
-diff -ru a/drivers/ata/ahci_platform.c b/drivers/ata/ahci_platform.c
---- a/drivers/ata/ahci_platform.c	2023-12-20 18:00:29.000000000 +0200
-+++ b/drivers/ata/ahci_platform.c	2026-10-02 19:00:00.000000000 +0300
+--- a/arch/arm/mm/Kconfig
++++ b/arch/arm/mm/Kconfig
+@@ -932,7 +932,7 @@
+ 
+ config DMA_CACHE_RWFO
+ 	bool "Enable read/write for ownership DMA cache maintenance"
+-	depends on CPU_V6K && SMP
++	depends on CPU_V6K && SMP && !ARCH_CNS3XXX
+ 	default y
+ 	help
+ 	  The Snoop Control Unit on ARM11MPCore does not detect the
+--- a/drivers/ata/ahci_platform.c
++++ b/drivers/ata/ahci_platform.c
 @@ -36,6 +36,21 @@
  	.port_ops	= &ahci_platform_ops,
  };
@@ -1118,3 +1041,63 @@ diff -ru a/drivers/ata/ahci_platform.c b/drivers/ata/ahci_platform.c
  	rc = ahci_platform_init_host(pdev, hpriv, port,
  				     &ahci_platform_sht);
  	if (rc)
+--- a/drivers/mmc/host/sdhci-cns3xxx.c
++++ b/drivers/mmc/host/sdhci-cns3xxx.c
+@@ -85,9 +85,9 @@
+ 	.ops = &sdhci_cns3xxx_ops,
+ 	.quirks = SDHCI_QUIRK_BROKEN_DMA |
+ 		  SDHCI_QUIRK_DATA_TIMEOUT_USES_SDCLK |
+-		  SDHCI_QUIRK_INVERTED_WRITE_PROTECT |
+ 		  SDHCI_QUIRK_CAP_CLOCK_BASE_BROKEN |
+-		  SDHCI_QUIRK_BROKEN_TIMEOUT_VAL,
++		  SDHCI_QUIRK_BROKEN_TIMEOUT_VAL |
++		  SDHCI_QUIRK_BROKEN_CARD_DETECTION,
+ };
+ 
+ static int sdhci_cns3xxx_probe(struct platform_device *pdev)
+--- a/drivers/net/ethernet/cavium/Makefile
++++ b/drivers/net/ethernet/cavium/Makefile
+@@ -4,6 +4,4 @@
+ #
+ obj-$(CONFIG_CNS3XXX_ETH) += cns3xxx_eth.o
+ obj-$(CONFIG_NET_VENDOR_CAVIUM) += common/
+-obj-$(CONFIG_NET_VENDOR_CAVIUM) += thunder/
+-obj-$(CONFIG_NET_VENDOR_CAVIUM) += liquidio/
+ obj-$(CONFIG_NET_VENDOR_CAVIUM) += octeon/
+--- a/drivers/pci/probe.c
++++ b/drivers/pci/probe.c
+@@ -2830,7 +2830,8 @@
+ 	 * In the "safe" case, do not configure the MRRS.  There appear to be
+ 	 * issues with setting MRRS to 0 on a number of devices.
+ 	 */
+-	if (pcie_bus_config != PCIE_BUS_PERFORMANCE)
++	if (pcie_bus_config != PCIE_BUS_PERFORMANCE &&
++	    pcie_bus_config != PCIE_BUS_PEER2PEER)
+ 		return;
+ 
+ 	/*
+--- a/drivers/spi/spi.c
++++ b/drivers/spi/spi.c
+@@ -1528,6 +1528,9 @@
+ 	list_for_each_entry(xfer, &msg->transfers, transfer_list) {
+ 		trace_spi_transfer_start(msg, xfer);
+ 
++		xfer->last_in_message_list =
++			list_is_last(&xfer->transfer_list, &msg->transfers);
++
+ 		spi_statistics_add_transfer_stats(statm, xfer, ctlr);
+ 		spi_statistics_add_transfer_stats(stats, xfer, ctlr);
+ 
+--- a/include/linux/spi/spi.h
++++ b/include/linux/spi/spi.h
+@@ -1052,6 +1052,10 @@
+ 
+ 	struct list_head transfer_list;
+ 
++#ifdef CONFIG_ARCH_CNS3XXX
++	unsigned	last_in_message_list;
++#endif
++
+ #define SPI_TRANS_FAIL_NO_START	BIT(0)
+ 	u16		error;
+ };

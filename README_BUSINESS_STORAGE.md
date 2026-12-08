@@ -43,9 +43,10 @@ There is no per-model build option — the build is always universal.
 
 | Path                           | What                                                               |
 |--------------------------------|--------------------------------------------------------------------|
-| `0001-SC-linux-6.1.28.patch`   | **Upstream** base patch. Unchanged.                                |
+| `0001-SC-linux-6.1.194.patch`  | Upstream base patch re-based onto vanilla 6.1.194 (exact context; the 64K-only `mm/memory.c` hunk is dropped, so the 64K variant is untested). Used by the build. |
+| `0001-SC-linux-6.1.28.patch`   | **Upstream** original base patch (for 6.1.28). Unchanged, reference only. |
 | `new-files/`                   | **Upstream** replacement/new source files, plus our new driver `drivers/i2c/busses/i2c-cns3xxx.c`. Copied into the tree before our patches. |
-| `patches-business-storage/`    | Our Business Storage deltas, `0002`..`0018`, applied after `0001-SC`. |
+| `patches-business-storage/`    | Our Business Storage deltas, `0002`..`0019`, applied after `0001-SC`, with `--fuzz=0` (no offsets). |
 | `config-sc-v6.1.69-basic.{4K,64K}.txt` | **Upstream** base kernel configs.                          |
 | `scripts/build-kernel.sh`      | Cross-build driver: extracts the kernel, applies `0001-SC`, copies `new-files/`, applies our patches, sets the Business Storage config deltas, builds `uImage` + modules. |
 | `scripts/`                     | Supporting tools (initramfs, rootfs, uImage helper).               |
@@ -72,9 +73,10 @@ The patches are numbered from `0002` so they sort directly after the upstream
 | `0013` wire CPU hotplug ops              | `.cpu_die/kill/disable` in smp_ops (suspend prerequisite) |
 | `0014` power-button wakeup               | Power button as a wake source |
 | `0015` doze arm only RTC + GPIOA         | mask the noisy switch line during doze |
-| `0016` clean D-cache after vmalloc PGD sync | real fix for the random "kernel stack overflow" (ARMv6 SMP + VMAP_STACK) |
+| `0016` clean D-cache after vmalloc PGD sync (in `memcpy_pgd()`) | real fix for the random "kernel stack overflow" (ARMv6 SMP + VMAP_STACK) |
 | `0017` RTC: deliver alarm IRQ to the core | `hwclock -r` / update interrupts work; `.alarm_irq_enable` |
 | `0018` Wake-on-LAN | RTL8211E `get_wol/set_wol` + ethtool + `.shutdown` arming for power-off (stock `pse_init.c` sequence). Verified on the 2-Bay: WoL works per port, independently |
+| `0019` f2fs: fix NULL deref in `f2fs_issue_flush()` | backport of mainline `b3d83066cbeb` (adapted to 6.1.194): allocate `fcc_info` even on read-only mounts. Fixes the fsync Oops when a `ro`-mounted f2fs root is remounted rw (6.1.y regression after `67bbc929bb05`). Replaces our earlier local workaround. Verified on the 2-Bay (`ro` root remounted rw, no Oops) |
 
 ## Building
 
@@ -85,13 +87,13 @@ scripts/build-kernel.sh
 One universal image serves all three chassis (the model is detected at runtime
 from the u-boot `model_name` env), so there is no per-model build flag. The
 kernel gets `CONFIG_LOCALVERSION=-whitney`, so the release string is
-`6.1.69-whitney` and every artifact carries that suffix.
+`6.1.194-whitney` and every artifact carries that suffix.
 
-Output in `out/` (with `<ver>` = `6.1.69-whitney` and `<date>` = build date
+Output in `out/` (with `<ver>` = `6.1.194-whitney` and `<date>` = build date
 `YYMMDD`, today's by default, override with `BUILD_DATE=YYMMDD`). File names are
 final: they can be published as-is, and the date tells builds apart.
 * `uImage-<ver>-<date>` — the kernel image for TFTP / SD boot (internal name
-  `Linux-6.1.69-whitney`).
+  `Linux-6.1.194-whitney`).
 * `modules-<ver>-<date>.tar.gz` — the `/lib/modules/<ver>` tree; unpack under the
   rootfs root (`tar -C <rootfs> -xzf ...`).
 * `linux-modules-<ver>_<date>_armel.deb` — the same module tree as an installable

@@ -164,7 +164,6 @@ and eth0 is unaffected. build-kernel.sh enables the option for the universal
 image; whitney_detect_model() (patch 0004) demotes a 1-Bay to one port at
 runtime, so the same image is correct on every chassis.
 
-diff -ur a/arch/arm/mach-cns3xxx/Kconfig b/arch/arm/mach-cns3xxx/Kconfig
 --- a/arch/arm/mach-cns3xxx/Kconfig
 +++ b/arch/arm/mach-cns3xxx/Kconfig
 @@ -58,6 +58,22 @@
@@ -190,7 +189,6 @@ diff -ur a/arch/arm/mach-cns3xxx/Kconfig b/arch/arm/mach-cns3xxx/Kconfig
  config CNS3XXX_FAKE_SGNOTIFY_NODE
          bool "Create a fake sgnotify node for Seagate Central"
  	depends on MACH_SEAGATE_CENTRAL
-diff -ur a/arch/arm/mach-cns3xxx/seagate.c b/arch/arm/mach-cns3xxx/seagate.c
 --- a/arch/arm/mach-cns3xxx/seagate.c
 +++ b/arch/arm/mach-cns3xxx/seagate.c
 @@ -230,17 +230,50 @@
@@ -244,7 +242,6 @@ diff -ur a/arch/arm/mach-cns3xxx/seagate.c b/arch/arm/mach-cns3xxx/seagate.c
  };
  
  static struct resource seagate_net_resource[] = {
-diff -ur a/drivers/net/ethernet/cavium/cns3xxx_eth.c b/drivers/net/ethernet/cavium/cns3xxx_eth.c
 --- a/drivers/net/ethernet/cavium/cns3xxx_eth.c
 +++ b/drivers/net/ethernet/cavium/cns3xxx_eth.c
 @@ -651,9 +651,28 @@

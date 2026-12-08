@@ -46,7 +46,6 @@ Not yet verified on the board: whether sdhci-cns3xxx actually probes on this SoC
 st7066 LCD also sit on GPIO). Reverting is a reboot with the option off; nothing is
 written to the card by this change.
 
-diff -ur a/arch/arm/mach-cns3xxx/Kconfig b/arch/arm/mach-cns3xxx/Kconfig
 --- a/arch/arm/mach-cns3xxx/Kconfig
 +++ b/arch/arm/mach-cns3xxx/Kconfig
 @@ -39,6 +39,25 @@
@@ -75,10 +74,9 @@ diff -ur a/arch/arm/mach-cns3xxx/Kconfig b/arch/arm/mach-cns3xxx/Kconfig
  config CNS3XXX_FAKE_SGNOTIFY_NODE
          bool "Create a fake sgnotify node for Seagate Central"
  	depends on MACH_SEAGATE_CENTRAL
-diff -ur a/arch/arm/mach-cns3xxx/seagate.c b/arch/arm/mach-cns3xxx/seagate.c
 --- a/arch/arm/mach-cns3xxx/seagate.c
 +++ b/arch/arm/mach-cns3xxx/seagate.c
-@@ -773,14 +773,18 @@
+@@ -943,14 +943,18 @@
  	platform_add_devices(cns3420_pdevs, ARRAY_SIZE(cns3420_pdevs));
  
  	cns3xxx_ahci_init();

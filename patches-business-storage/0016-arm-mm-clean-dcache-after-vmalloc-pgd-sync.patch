@@ -39,36 +39,30 @@ changed, i.e. when the vmalloc area got a new 2 MB page table - not on every
 context switch. On CPUs with coherent walks clean_dcache_area() is a no-op.
 --- a/arch/arm/mm/ioremap.c
 +++ b/arch/arm/mm/ioremap.c
-@@ -117,14 +117,29 @@
+@@ -129,9 +129,24 @@
+ static void memcpy_pgd(struct mm_struct *mm, unsigned long start,
+ 		       unsigned long end)
+ {
++	pgd_t *dst = pgd_offset(mm, start);
++	size_t size;
++
+ 	end = ALIGN(end, PGDIR_SIZE);
+-	memcpy(pgd_offset(mm, start), pgd_offset_k(start),
+-	       sizeof(pgd_t) * (pgd_index(end) - pgd_index(start)));
++	size = sizeof(pgd_t) * (pgd_index(end) - pgd_index(start));
++	memcpy(dst, pgd_offset_k(start), size);
++	/*
++	 * CPUs that do not walk the page tables through the L1 D-cache (ARMv6,
++	 * including ARM11 MPCore SMP: TTB_FLAGS_SMP has no IRGN bits) read the
++	 * tables from memory. Write the copied entries back before they can be
++	 * used, exactly as pgd_alloc() and copy_pmd() do. Otherwise the first
++	 * stack access after cpu_switch_mm() may see a stale entry for a
++	 * vmap'ed task stack and fault ("kernel stack overflow" from
++	 * check_and_switch_context with an untouched stack).
++	 * clean_dcache_area() is a no-op where walks are coherent.
++	 */
++	clean_dcache_area(dst, size);
++	dsb(ishst);
+ }
  
  void __check_vmalloc_seq(struct mm_struct *mm)
- {
-+	const size_t size = sizeof(pgd_t) * (pgd_index(VMALLOC_END) -
-+					     pgd_index(VMALLOC_START));
- 	int seq;
- 
- 	do {
- 		seq = atomic_read(&init_mm.context.vmalloc_seq);
- 		memcpy(pgd_offset(mm, VMALLOC_START),
--		       pgd_offset_k(VMALLOC_START),
--		       sizeof(pgd_t) * (pgd_index(VMALLOC_END) -
--					pgd_index(VMALLOC_START)));
-+		       pgd_offset_k(VMALLOC_START), size);
-+		/*
-+		 * The hardware table walker of CPUs that do not walk the page
-+		 * tables through the L1 D-cache (ARMv6, including ARM11 MPCore
-+		 * SMP: TTB_FLAGS_SMP has no IRGN bits) reads the tables from
-+		 * memory. Write the copied entries back before they can be
-+		 * used, exactly as pgd_alloc() and copy_pmd() do. Otherwise
-+		 * the first stack access after cpu_switch_mm() may see a stale
-+		 * entry for a vmap'ed task stack and fault, and the abort
-+		 * handler faults again on the same unmapped stack until the
-+		 * VMAP_STACK overflow check fires ("kernel stack overflow"
-+		 * from check_and_switch_context with an untouched stack).
-+		 * cpu_dcache_clean_area() is a no-op where walks are coherent.
-+		 */
-+		clean_dcache_area(pgd_offset(mm, VMALLOC_START), size);
-+		dsb(ishst);
- 		/*
- 		 * Use a store-release so that other CPUs that observe the
- 		 * counter's new value are guaranteed to see the results of the
