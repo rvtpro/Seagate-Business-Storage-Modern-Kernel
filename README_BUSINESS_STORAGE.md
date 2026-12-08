@@ -16,11 +16,12 @@ defconfigs, `button.c`, and the `cns3xxx_pse_init` Ethernet driver).
 | RAM                | 256 MB          | 512 MB        | 512 MB            | 512 MB              |
 | Ethernet ports     | 1               | 1             | 2                 | 2                   |
 | Internal SD/MMC    | no              | no            | yes               | yes                 |
-| SATA ports         | 1               | 1             | 3 (2 bays + USM)  | 4 (+RAID10)         |
+| SATA ports         | 1               | 1             | 3 (2 bays + USM)  | 5 (4 bays + USM)    |
 | Front-panel buttons| -               | 3             | 3                 | 2                   |
 
 SATA notes: the 2-Bay has a third SATA port behind the USM (user-swappable
-media) slot in addition to its two drive bays. The stock defconfigs enable the
+media) slot in addition to its two drive bays. The 4-Bay likewise has five
+SATA ports (four drive bays + USM). The stock defconfigs enable the
 SATA Port Multiplier (`CONFIG_SATA_PMP`) on all three Whitney models, and this
 build does the same, so PMP is not 4-Bay-specific. The extra `CONFIG_SATA_SIL24`
 controller is present on 2/4-Bay but not 1-Bay; the 4-Bay additionally enables

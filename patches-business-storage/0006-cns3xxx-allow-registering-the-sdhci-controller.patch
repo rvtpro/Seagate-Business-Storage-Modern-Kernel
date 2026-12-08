@@ -97,8 +97,8 @@ diff -ur a/arch/arm/mach-cns3xxx/seagate.c b/arch/arm/mach-cns3xxx/seagate.c
 +	 * stock kernels and the stock rootfs.
  	 */
 -	printk (KERN_WARN "%s  NOTE : ENABLING SDHCI. THIS WILL DISABLE USB ON SEAGATE CENTRAL!!! \n", __FUNCTION__);
-+	printk(KERN_WARNING
-+	       "%s: enabling SDHCI; this disables SoC USB on Seagate Central\n",
++	printk(KERN_INFO
++	       "%s: enabling SDHCI (MMC/SD pins shared with GPIOA)\n",
 +	       __func__);
  	cns3xxx_sdhci_init();
  #endif

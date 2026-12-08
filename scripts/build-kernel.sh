@@ -277,6 +277,11 @@ export CROSS_COMPILE="$CROSS"
 export KBUILD_OUTPUT="$OBJ"
 export LOADADDR=0x22000000
 
+# Do not leak the builder's login and hostname into the published kernel. They
+# end up in the "Linux version ..." banner (dmesg, /proc/version). Override with
+# KBUILD_BUILD_USER / KBUILD_BUILD_HOST if you want something else.
+export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-builder}"
+export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-localhost}"
 MAKE=(make -C "$SRC" O="$OBJ" ARCH=arm CROSS_COMPILE="$CROSS" LOADADDR=0x22000000)
 
 # --- configuration deltas for the 2-Bay ------------------------------------
@@ -430,6 +435,15 @@ set_opt CONFIG_NTFS3_FS_POSIX_ACL y
 # WFI), ported from the stock 2.6.35 pm.c. Turn the option on so that code and
 # the generic suspend path are built in.
 set_opt CONFIG_SUSPEND y
+# Built-in default command line, appended to whatever U-Boot passes (EXTEND).
+# console= no longer has to be typed on every boot; an explicit console= in
+# bootargs still works (the last one wins). Deliberately NO mem=: the
+# bootloader's ATAG_MEM already describes 512M@0x20000000 (the kernel logs
+# "Bootloader detected DRAM start 0x20000000 size 0x20000000"), and a second
+# mem= would discard it and add a duplicate region.
+set_opt CONFIG_CMDLINE_FROM_BOOTLOADER n
+set_opt CONFIG_CMDLINE_EXTEND y
+set_opt CONFIG_CMDLINE "\"console=ttyS0,38400\""
 set_opt CONFIG_OVERLAY_FS y
 set_opt CONFIG_F2FS_FS y
 
@@ -648,7 +662,7 @@ if [ "\$1" = remove ] || [ "\$1" = purge ]; then
           "/lib/modules/$KVER_FULL/modules.dep.bin" 2>/dev/null || true
 fi
 EOF
-    chmod 0755 "$DEBROOT/DEBIAN/postinst" "$DEBROOT/DEBIAN/postrm"
+    chmod 0755 "$DEBROOT/DEBIAN" "$DEBROOT/DEBIAN/postinst" "$DEBROOT/DEBIAN/postrm"
 
     DEB_FILE="$OUT/${PKG_NAME}_${PKG_VER}_${DEB_ARCH}.deb"
     fakeroot dpkg-deb --build "$DEBROOT" "$DEB_FILE" >/dev/null
